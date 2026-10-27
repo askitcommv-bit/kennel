@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kennel</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M8 23v-9.5l8-6 8 6V23h-5v-5h-6v5z"/></svg></span>
+        <span class="brand-name" id="appName">Kennel</span>
+        <div class="menu-wrap">
+          <button class="icon-btn" id="menuBtn" aria-label="More" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
+          </button>
+          <div class="menu" id="menu" role="menu" hidden>
+            <button role="menuitem" data-cmd="stop-all">Stop all services</button>
+            <button role="menuitem" data-cmd="reveal-config">Open config folder</button>
+            <button role="menuitem" data-cmd="reveal-logs">Open logs folder</button>
+            <hr>
+            <button role="menuitem" data-cmd="quit">Quit Kennel</button>
+          </div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item" data-page="overview">
+          <span>Overview</span><span class="nav-meta" id="navSummary"></span>
+        </button>
+        <button class="nav-item" data-page="activity">
+          <span>Activity</span><span class="count" id="navUnseen" hidden></span>
+        </button>
+      </nav>
+
+      <div class="side-scroll">
+        <section class="side-section">
+          <h3 class="side-h">Stacks</h3>
+          <div id="stacks"></div>
+        </section>
+        <div id="groups"></div>
+        <button class="side-add" id="addSvc">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> New service
+        </button>
+      </div>
+
+      <footer class="sys" id="sys"></footer>
+    </aside>
+
+    <main class="main" id="main" tabindex="-1"></main>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

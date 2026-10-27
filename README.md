@@ -1,44 +1,60 @@
 # Kennel (working name)
 
-One window for the local dev + hosting stack. It replaces `_dodev.bat`, the
-`start_tunnel.bat` `goto loop` scripts and the `for /l` worker loops. It still runs
-the same commands and `.bat` files, but captures their output, monitors them, and restarts them
-through a configurable watchdog.
+A native Windows app that runs and watches the local dev + hosting stack. It replaces `_dodev.bat`,
+the `start_tunnel.bat` `goto loop` scripts and the `for /l` worker loops. It still runs the same
+commands and `.bat` files, but with no console windows. Output, health and restarts are all in one
+place.
 
-Zero dependencies, Node ≥ 18.
+Built in Rust (Tauri 2 + tokio). One `Kennel.exe` (~12 MB). Idles at ~30 MB RAM.
 
 ## Run
 
-- `Kennel.vbs`: no console window. Starts the supervisor and opens http://127.0.0.1:7777
-- `start-console.bat`: same, with a console (handy while hacking on it)
-- Running it again while it's already up just opens the dashboard.
-- **Quit** in the dashboard stops all services and exits. Closing the browser tab does not.
+`dist\Kennel.exe`. On first launch it creates `%APPDATA%\Kennel\config\services.json` from the
+bundled default and writes logs next to it in `logs\`.
 
-## What it does
+- **Closing the window keeps Kennel in the tray**, and your services keep running.
+  Left-click the tray icon to reopen. Right-click it to start a stack, stop everything or quit.
+- Launching it again just focuses the existing window.
+- **Portable mode:** put a `config\services.json` next to the exe, and Kennel uses that folder instead.
+  `KENNEL_HOME` overrides both.
 
-| Old way | Kennel |
+## Build
+
+```
+cargo build --release
+```
+
+Output: `target\release\kennel.exe`. Needs Rust (MSVC toolchain) and WebView2, which ships with Windows 11.
+The UI in `ui\` is embedded at compile time.
+
+## How it replaces the batch files
+
+| Before | Kennel |
 | --- | --- |
-| `wt new-tab` per service | Every process runs hidden; output goes to the dashboard (per-service or merged), plus `logs/<id>.log` |
-| `for /l … timeout 2` worker loops | Watchdog mode **Loop**: re-run after each exit, with a configurable delay and a crash guard |
-| `:loop / goto loop` tunnels | Mode **Always**: exponential backoff (5s → 7.5s → … max 60s), never gives up (`maxRestarts: 0`) |
-| Nothing notices a hung ComfyUI/llama | HTTP/TCP **health checks** with startup grace, and an optional restart after N failures |
-| Starting things twice by accident | Port check before start. If the port is taken, the service shows as *running outside* instead |
-| Remember the start order | `dependsOn`: tunnels wait for ComfyUI/llama, workers wait for their backend |
-| `_dodev.bat` | **Profiles**: Local dev, Host Date2Night, Host objify (one click each) |
+| `wt new-tab` per service | Hidden processes; output per service or combined, also in `logs\<id>.log` |
+| `for /l … timeout 2` worker loops | Watchdog mode **Loop**: re-runs after each exit, counts failed runs |
+| `:loop / goto loop` tunnels | **Always restart** with growing waits (5s → 7.5s → … 60s); never gives up |
+| Nothing notices a hung ComfyUI/llama | HTTP/TCP **health checks**, with startup grace and restart after N failures |
+| Starting something twice by mistake | Port check before start. A taken port shows as *running outside Kennel* |
+| Remembering start order | **Depends on**: tunnels wait for ComfyUI/llama, workers for their backend |
+| `_dodev.bat` | **Stacks**: Local dev, Host Date2Night, Host objify |
+| Orphaned python/php after a crash | Every service runs in a **Windows Job Object**. If Kennel dies, even when killed from Task Manager, its whole process tree goes with it |
 
-Crash-loop guard: more than `maxRestarts` crashes within `windowSec`, and the watchdog
-stops trying, marks the service **failed**, and shows a toast. Fix the cause, then press **Reset**.
+Crash-loop guard: more than *N* crashes within the window, and the watchdog stops, marks the service
+**failed**, and shows a Windows notification. Fix the cause, then press **Reset**.
 
-## Config
+## Code map
 
-Everything is in `config/services.json`, and the Settings tab writes to the same file.
-The **Demo** profile runs three fake services (crashing, looping, hanging), so you can watch
-the watchdog without touching the real stack.
+- `src/supervisor.rs`: one tokio actor per service (spawn, watchdog, backoff, health, logs)
+- `src/job.rs`: Job Object wrapper (the only `unsafe` besides the system-stats FFI)
+- `src/health.rs`: TCP / HTTP probes
+- `src/main.rs`: window, tray, IPC commands
+- `src/demo.rs`: `Kennel.exe --demo flaky|worker|hang`, fake services for the Demo stack
+- `ui/`: the interface (plain HTML/CSS/JS)
+- `legacy-node/`: the first Node prototype, kept for reference. Safe to delete.
 
-## Prototype limits / next steps
+## Not yet
 
-- Kennel doesn't adopt processes started elsewhere. It only detects them by port.
-- If Kennel is hard-killed (Task Manager), its children are orphaned. A Windows Job Object
-  would fix this.
-- Profiles are edited in the JSON only.
-- Could become a tray app (Electron/Tauri) with "start with Windows" and native notifications.
+- Start with Windows (could use `tauri-plugin-autostart`)
+- Editing stacks in the UI (JSON only for now)
+- HTTPS health checks (local `http://` only)

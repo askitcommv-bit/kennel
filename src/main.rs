@@ -1,0 +1,309 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod demo;
+mod health;
+mod job;
+mod supervisor;
+mod system;
+
+use config::{Paths, ServiceCfg};
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use supervisor::{lock, LogLine, Msg, Overview, Supervisor, UiEvent, CREATE_NO_WINDOW};
+use system::{Sampler, SystemStats};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::mpsc;
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+pub fn spawn<F>(f: F) -> tauri::async_runtime::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tauri::async_runtime::spawn(f)
+}
+
+type Sup<'a> = State<'a, Arc<Supervisor>>;
+struct Stats(Mutex<SystemStats>);
+struct Home(std::path::PathBuf);
+
+// ---- commands -----------------------------------------------------------
+
+#[tauri::command]
+fn overview(sup: Sup) -> Overview {
+    sup.overview()
+}
+
+#[tauri::command]
+fn system_stats(stats: State<Stats>) -> SystemStats {
+    lock(&stats.0).clone()
+}
+
+#[tauri::command]
+fn logs(sup: Sup, id: Option<String>, n: Option<usize>) -> Vec<LogLine> {
+    match id {
+        Some(id) => sup.get(&id).map(|h| lock(&h.shared).logs.iter().cloned().collect()).unwrap_or_default(),
+        None => sup.merged_logs(n.unwrap_or(2000).min(6000)),
+    }
+}
+
+#[tauri::command]
+fn clear_logs(sup: Sup, id: String) {
+    if let Some(h) = sup.get(&id) {
+        lock(&h.shared).logs.clear();
+    }
+}
+
+#[tauri::command]
+fn service_action(sup: Sup, id: String, action: String) -> Result<(), String> {
+    let h = sup.get(&id).ok_or("No such service")?;
+    match action.as_str() {
+        "start" => sup.start(id),
+        "stop" => h.send(Msg::Stop(None)),
+        "restart" => h.send(Msg::Restart("manual restart".into())),
+        "reset" => h.send(Msg::Reset),
+        _ => return Err(format!("Unknown action {action}")),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn profile_action(sup: Sup<'_>, id: String, action: String) -> Result<(), String> {
+    match action.as_str() {
+        "start" => sup.start_profile(&id),
+        "stop" => sup.stop_profile(&id).await,
+        _ => return Err(format!("Unknown action {action}")),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_all(sup: Sup<'_>) -> Result<(), String> {
+    sup.stop_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_service(sup: Sup, cfg: ServiceCfg, create: bool) -> Result<(), String> {
+    sup.upsert(cfg, create)
+}
+
+#[tauri::command]
+async fn delete_service(app: AppHandle, sup: Sup<'_>, id: String) -> Result<(), String> {
+    sup.remove(&id).await?;
+    let _ = app.emit("reload", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Only http(s) links can be opened".into());
+    }
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reveal(home: State<Home>, what: String) -> Result<(), String> {
+    let path = match what.as_str() {
+        "config" => home.0.join("config"),
+        "logs" => home.0.join("logs"),
+        _ => return Err("Unknown location".into()),
+    };
+    std::process::Command::new("explorer").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn quit(app: AppHandle, sup: Sup<'_>) -> Result<(), String> {
+    sup.stop_all().await;
+    app.exit(0);
+    Ok(())
+}
+
+// ---- app ----------------------------------------------------------------
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Batches log lines (ComfyUI can print hundreds a second) and forwards everything to the UI.
+async fn forward(app: AppHandle, sup: Arc<Supervisor>, mut rx: mpsc::UnboundedReceiver<UiEvent>) {
+    let mut logs: Vec<LogLine> = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(120));
+    let mut last_tip = String::new();
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                None => break,
+                Some(UiEvent::Log(l)) => logs.push(l),
+                Some(UiEvent::Service(s)) => {
+                    let _ = app.emit("service", s);
+                    let (up, total, attention) = sup.summary();
+                    let tip = if attention > 0 {
+                        format!("Kennel · {attention} need attention · {up}/{total} up")
+                    } else {
+                        format!("Kennel · {up}/{total} up")
+                    };
+                    if tip != last_tip {
+                        if let Some(t) = app.tray_by_id("main") {
+                            let _ = t.set_tooltip(Some(&tip));
+                        }
+                        last_tip = tip;
+                    }
+                }
+                Some(UiEvent::Event(e)) => {
+                    if e.level == "error" {
+                        let name = e.id.as_deref().and_then(|id| sup.get(id)).map(|h| h.name()).unwrap_or_else(|| "Kennel".into());
+                        let _ = app.notification().builder().title(name).body(&e.msg).show();
+                    }
+                    let _ = app.emit("event", e);
+                }
+            },
+            _ = tick.tick() => {
+                if !logs.is_empty() {
+                    let _ = app.emit("logs", std::mem::take(&mut logs));
+                }
+            }
+        }
+    }
+}
+
+fn build_tray(app: &tauri::App, sup: &Arc<Supervisor>) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Open Kennel", true, None::<&str>)?;
+    let profiles = sup.profiles();
+    let items: Vec<MenuItem<_>> = profiles
+        .iter()
+        .map(|p| MenuItem::with_id(app, format!("profile:{}", p.id), &p.name, true, None::<&str>))
+        .collect::<Result<_, _>>()?;
+    let refs: Vec<&dyn tauri::menu::IsMenuItem<_>> = items.iter().map(|i| i as &dyn tauri::menu::IsMenuItem<_>).collect();
+    let stacks = Submenu::with_items(app, "Start stack", true, &refs)?;
+    let stop = MenuItem::with_id(app, "stop-all", "Stop all services", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Kennel", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&show, &sep, &stacks, &stop, &sep2, &quit])?;
+
+    TrayIconBuilder::with_id("main")
+        .icon(app.default_window_icon().cloned().expect("window icon"))
+        .tooltip("Kennel")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, ev| {
+            let sup = app.state::<Arc<Supervisor>>().inner().clone();
+            let id = ev.id().as_ref().to_string();
+            match id.as_str() {
+                "show" => show_main(app),
+                "stop-all" => {
+                    spawn(async move { sup.stop_all().await });
+                }
+                "quit" => {
+                    let app = app.clone();
+                    spawn(async move {
+                        sup.stop_all().await;
+                        app.exit(0);
+                    });
+                }
+                other => {
+                    if let Some(pid) = other.strip_prefix("profile:") {
+                        sup.start_profile(pid);
+                    }
+                }
+            }
+        })
+        .on_tray_icon_event(|tray, ev| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--demo") {
+        demo::run(args.get(i + 1).map(String::as_str).unwrap_or(""));
+        return;
+    }
+
+    static HID_ONCE: AtomicBool = AtomicBool::new(false);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let paths = Paths::resolve()?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let sup = Supervisor::new(&paths, tx)?;
+            app.manage(sup.clone());
+            app.manage(Stats(Mutex::new(SystemStats::default())));
+            app.manage(Home(paths.home.clone()));
+
+            spawn(forward(app.handle().clone(), sup.clone(), rx));
+
+            let handle = app.handle().clone();
+            spawn(async move {
+                let mut sampler = Sampler::new();
+                loop {
+                    let s = sampler.sample().await;
+                    *lock(&handle.state::<Stats>().0) = s.clone();
+                    let _ = handle.emit("system", s);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            });
+
+            build_tray(app, &sup)?;
+            sup.autostart();
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps the watchdog running in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                if !HID_ONCE.swap(true, Ordering::Relaxed) {
+                    let _ = window
+                        .app_handle()
+                        .notification()
+                        .builder()
+                        .title("Kennel is still running")
+                        .body("Your services keep running. Reopen or quit from the tray icon.")
+                        .show();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            overview,
+            system_stats,
+            logs,
+            clear_logs,
+            service_action,
+            profile_action,
+            stop_all,
+            save_service,
+            delete_service,
+            open_url,
+            reveal,
+            quit
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Kennel");
+}

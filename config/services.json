@@ -1,69 +1,36 @@
 {
   "appName": "Kennel",
   "groups": [
-    {
-      "id": "web",
-      "name": "Web servers"
-    },
-    {
-      "id": "ai",
-      "name": "AI backends"
-    },
-    {
-      "id": "workers",
-      "name": "Workers"
-    },
-    {
-      "id": "tunnels",
-      "name": "SSH tunnels"
-    },
-    {
-      "id": "demo",
-      "name": "Demo · watchdog playground"
-    }
+    { "id": "web", "name": "Web servers" },
+    { "id": "ai", "name": "AI backends" },
+    { "id": "workers", "name": "Workers" },
+    { "id": "tunnels", "name": "SSH tunnels" },
+    { "id": "demo", "name": "Demo · watchdog playground" }
   ],
   "profiles": [
     {
       "id": "dev",
       "name": "Local dev",
       "description": "Replaces _dodev.bat",
-      "services": [
-        "php-date2night",
-        "php-heatlosspro",
-        "llama",
-        "comfyui",
-        "ai-worker",
-        "wingman-worker"
-      ]
+      "services": ["php-date2night", "php-heatlosspro", "llama", "comfyui", "ai-worker", "wingman-worker"]
     },
     {
       "id": "host-d2n",
       "name": "Host Date2Night",
       "description": "ComfyUI + llama.cpp exposed to the Date2Night VPS",
-      "services": [
-        "comfyui",
-        "llama",
-        "tunnel-d2n"
-      ]
+      "services": ["comfyui", "llama", "tunnel-d2n"]
     },
     {
       "id": "host-objify",
       "name": "Host objify",
       "description": "ComfyUI exposed to the objify VPS",
-      "services": [
-        "comfyui",
-        "tunnel-objify"
-      ]
+      "services": ["comfyui", "tunnel-objify"]
     },
     {
       "id": "demo",
       "name": "Demo",
       "description": "Harmless fake services to try the watchdog",
-      "services": [
-        "demo-flaky",
-        "demo-worker",
-        "demo-hang"
-      ]
+      "services": ["demo-flaky", "demo-worker", "demo-hang"]
     }
   ],
   "services": [
@@ -73,13 +40,10 @@
       "group": "web",
       "cwd": "C:\\AIdev\\Date2Night\\php-app",
       "command": "php -S 0.0.0.0:8000",
-      "health": {
-        "type": "tcp",
-        "intervalSec": 15
-      },
-      "watchdog": {
-        "mode": "always"
-      }
+      "port": 8000,
+      "url": "http://localhost:8000",
+      "health": { "type": "tcp", "intervalSec": 15 },
+      "watchdog": { "mode": "always" }
     },
     {
       "id": "php-heatlosspro",
@@ -87,13 +51,10 @@
       "group": "web",
       "cwd": "C:\\AIdev\\heatpump-heatloss-designer\\website_production",
       "command": "php -S 0.0.0.0:8002 router.php",
-      "health": {
-        "type": "tcp",
-        "intervalSec": 15
-      },
-      "watchdog": {
-        "mode": "always"
-      }
+      "port": 8002,
+      "url": "http://localhost:8002",
+      "health": { "type": "tcp", "intervalSec": 15 },
+      "watchdog": { "mode": "always" }
     },
     {
       "id": "llama",
@@ -102,18 +63,16 @@
       "cwd": "D:\\AI\\llama-b11899-bin-win-cuda-13.4-x64",
       "command": "llama_date2night.bat",
       "port": 4269,
+      "url": "http://localhost:4269",
       "health": {
         "type": "http",
-        "url": "/health",
+        "url": "http://127.0.0.1:4269/health",
         "intervalSec": 15,
         "timeoutMs": 5000,
         "startupGraceSec": 90,
         "failuresBeforeRestart": 4
       },
-      "watchdog": {
-        "mode": "always",
-        "restartDelaySec": 5
-      }
+      "watchdog": { "mode": "always", "restartDelaySec": 5 }
     },
     {
       "id": "comfyui",
@@ -122,21 +81,17 @@
       "cwd": "C:\\ComfyUI_portable",
       "command": "run_nvidia_gpu_with_ComfyUI-manager_nocompile.bat",
       "port": 8188,
+      "url": "http://localhost:8188",
       "health": {
         "type": "http",
-        "url": "/system_stats",
+        "url": "http://127.0.0.1:8188/system_stats",
         "intervalSec": 20,
         "timeoutMs": 8000,
         "startupGraceSec": 180,
         "failuresBeforeRestart": 4,
         "restartOnUnhealthy": false
       },
-      "watchdog": {
-        "mode": "always",
-        "restartDelaySec": 10,
-        "maxRestarts": 4,
-        "windowSec": 600
-      }
+      "watchdog": { "mode": "always", "restartDelaySec": 10, "maxRestarts": 4, "windowSec": 600 }
     },
     {
       "id": "ai-worker",
@@ -144,15 +99,8 @@
       "group": "workers",
       "cwd": "C:\\AIdev\\Date2Night\\php-app",
       "command": "php C:\\AIdev\\Date2Night\\php-app\\scripts\\ai_worker.php",
-      "dependsOn": [
-        "comfyui"
-      ],
-      "watchdog": {
-        "mode": "loop",
-        "loopDelaySec": 2,
-        "maxRestarts": 10,
-        "windowSec": 120
-      }
+      "dependsOn": ["comfyui"],
+      "watchdog": { "mode": "loop", "loopDelaySec": 2, "maxRestarts": 10, "windowSec": 120 }
     },
     {
       "id": "wingman-worker",
@@ -160,15 +108,8 @@
       "group": "workers",
       "cwd": "C:\\AIdev\\Date2Night\\php-app",
       "command": "php C:\\AIdev\\Date2Night\\php-app\\scripts\\wingman_worker.php",
-      "dependsOn": [
-        "llama"
-      ],
-      "watchdog": {
-        "mode": "loop",
-        "loopDelaySec": 2,
-        "maxRestarts": 10,
-        "windowSec": 120
-      }
+      "dependsOn": ["llama"],
+      "watchdog": { "mode": "loop", "loopDelaySec": 2, "maxRestarts": 10, "windowSec": 120 }
     },
     {
       "id": "tunnel-d2n",
@@ -177,17 +118,8 @@
       "description": "Remote-forwards 8188 (ComfyUI) and 4269 (llama) to the VPS",
       "command": "ssh -v -N -i \"%USERPROFILE%\\.ssh\\d2n_tunnel\" -o \"IdentitiesOnly yes\" -o \"BatchMode yes\" -o \"ServerAliveInterval 15\" -o \"ServerAliveCountMax 4\" -o \"TCPKeepAlive yes\" -o \"ExitOnForwardFailure yes\" -o \"ConnectTimeout 30\" -o \"ConnectionAttempts 10\" -R 8188:127.0.0.1:8188 -R 4269:127.0.0.1:4269 date2night@203.0.113.10",
       "readyPattern": "remote forward success",
-      "dependsOn": [
-        "comfyui",
-        "llama"
-      ],
-      "watchdog": {
-        "mode": "always",
-        "restartDelaySec": 5,
-        "backoffMultiplier": 1.5,
-        "maxDelaySec": 60,
-        "maxRestarts": 0
-      }
+      "dependsOn": ["comfyui", "llama"],
+      "watchdog": { "mode": "always", "restartDelaySec": 5, "backoffMultiplier": 1.5, "maxDelaySec": 60, "maxRestarts": 0 }
     },
     {
       "id": "tunnel-objify",
@@ -196,65 +128,36 @@
       "description": "Remote-forwards 8188 (ComfyUI) to the VPS",
       "command": "ssh -v -N -i \"%USERPROFILE%\\.ssh\\objify_tunnel\" -o \"IdentitiesOnly yes\" -o \"BatchMode yes\" -o \"ServerAliveInterval 15\" -o \"ServerAliveCountMax 4\" -o \"TCPKeepAlive yes\" -o \"ExitOnForwardFailure yes\" -o \"ConnectTimeout 30\" -o \"ConnectionAttempts 10\" -R 8188:127.0.0.1:8188 objify@203.0.113.20",
       "readyPattern": "remote forward success",
-      "dependsOn": [
-        "comfyui"
-      ],
-      "watchdog": {
-        "mode": "always",
-        "restartDelaySec": 5,
-        "backoffMultiplier": 1.5,
-        "maxDelaySec": 60,
-        "maxRestarts": 0
-      }
+      "dependsOn": ["comfyui"],
+      "watchdog": { "mode": "always", "restartDelaySec": 5, "backoffMultiplier": 1.5, "maxDelaySec": 60, "maxRestarts": 0 }
     },
     {
       "id": "demo-flaky",
       "name": "Flaky server",
       "group": "demo",
       "description": "Crashes every 5–15s. Shows exponential backoff and the crash-loop guard.",
-      "command": "node demo\\flaky.js",
-      "watchdog": {
-        "mode": "always",
-        "restartDelaySec": 2,
-        "backoffMultiplier": 2,
-        "maxDelaySec": 20,
-        "maxRestarts": 4,
-        "windowSec": 120
-      }
+      "command": "\"%KENNEL_EXE%\" --demo flaky",
+      "watchdog": { "mode": "always", "restartDelaySec": 2, "backoffMultiplier": 2, "maxDelaySec": 20, "maxRestarts": 4, "windowSec": 120 }
     },
     {
       "id": "demo-worker",
       "name": "Queue worker",
       "group": "demo",
       "description": "Processes one job and exits, like ai_worker.php. Loop mode replaces the for /l loop.",
-      "command": "node demo\\worker.js",
-      "dependsOn": [
-        "demo-hang"
-      ],
-      "watchdog": {
-        "mode": "loop",
-        "loopDelaySec": 3
-      }
+      "command": "\"%KENNEL_EXE%\" --demo worker",
+      "dependsOn": ["demo-hang"],
+      "watchdog": { "mode": "loop", "loopDelaySec": 3 }
     },
     {
       "id": "demo-hang",
       "name": "Hanging API",
       "group": "demo",
       "description": "Stops answering after ~25s while the process stays alive. Health check catches it.",
-      "command": "node demo\\hang.js",
+      "command": "\"%KENNEL_EXE%\" --demo hang",
       "port": 7790,
-      "health": {
-        "type": "http",
-        "url": "/",
-        "intervalSec": 4,
-        "timeoutMs": 1500,
-        "startupGraceSec": 5,
-        "failuresBeforeRestart": 3
-      },
-      "watchdog": {
-        "mode": "always",
-        "maxRestarts": 0
-      }
+      "url": "http://localhost:7790",
+      "health": { "type": "http", "url": "http://127.0.0.1:7790/", "intervalSec": 4, "timeoutMs": 1500, "startupGraceSec": 5, "failuresBeforeRestart": 3 },
+      "watchdog": { "mode": "always", "maxRestarts": 0 }
     }
   ]
 }
