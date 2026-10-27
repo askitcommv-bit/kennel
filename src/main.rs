@@ -147,6 +147,29 @@ fn reveal(home: State<Home>, what: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn rename_group(app: AppHandle, sup: Sup, id: String, name: String) -> Result<(), String> {
+    sup.rename_group(&id, &name)?;
+    let _ = app.emit("groups", sup.groups());
+    Ok(())
+}
+
+#[tauri::command]
+fn move_service(sup: Sup, id: String, group: String) -> Result<(), String> {
+    sup.move_service(&id, &group)
+}
+
+#[tauri::command]
+fn get_notify(sup: Sup) -> bool {
+    sup.notify_crashes()
+}
+
+#[tauri::command]
+fn set_notify(sup: Sup, on: bool) -> Result<bool, String> {
+    sup.set_notify_crashes(on)?;
+    Ok(sup.notify_crashes())
+}
+
+#[tauri::command]
 fn get_autostart(app: AppHandle) -> Result<bool, String> {
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
@@ -199,11 +222,12 @@ async fn forward(app: AppHandle, sup: Arc<Supervisor>, mut rx: mpsc::UnboundedRe
                     }
                 }
                 Some(UiEvent::Event(e)) => {
-                    if e.level == "error" {
-                        let name = e.id.as_deref().and_then(|id| sup.get(id)).map(|h| h.name()).unwrap_or_else(|| "Kennel".into());
-                        let _ = app.notification().builder().title(name).body(&e.msg).show();
-                    }
                     let _ = app.emit("event", e);
+                }
+                Some(UiEvent::Alert(a)) => {
+                    if sup.notify_crashes() {
+                        let _ = app.notification().builder().title(&a.title).body(&a.body).show();
+                    }
                 }
             },
             _ = tick.tick() => {
@@ -348,6 +372,10 @@ fn main() {
             reveal,
             get_autostart,
             set_autostart,
+            rename_group,
+            move_service,
+            get_notify,
+            set_notify,
             quit
         ])
         .run(tauri::generate_context!())

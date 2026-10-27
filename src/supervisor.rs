@@ -125,10 +125,19 @@ pub struct WatchEvent {
     pub msg: String,
 }
 
+/// Something worth a Windows notification: a crash, a hang, a give-up or a recovery.
+/// The body always says what Kennel is doing about it.
+#[derive(Clone, Debug)]
+pub struct Alert {
+    pub title: String,
+    pub body: String,
+}
+
 pub enum UiEvent {
     Service(Snapshot),
     Log(LogLine),
     Event(WatchEvent),
+    Alert(Alert),
 }
 
 pub struct Ctx {
@@ -137,6 +146,7 @@ pub struct Ctx {
     home: PathBuf,
     exe: String,
     events: Mutex<VecDeque<WatchEvent>>,
+    pub notify_crashes: std::sync::atomic::AtomicBool,
 }
 
 impl Ctx {
@@ -324,6 +334,10 @@ struct Actor {
     port_retries: u32,
     ever_started: bool,
     stop_waiters: Vec<oneshot::Sender<()>>,
+    /// An unresolved crash/hang has been announced. Suppresses repeat notifications
+    /// (a tunnel retrying every minute) until the service has run stably again.
+    incident: bool,
+    stable_at: Option<Instant>,
 }
 
 async fn sleep_opt(at: Option<Instant>) {
@@ -366,6 +380,12 @@ impl Actor {
         self.ctx.event(Some(&self.id()), level, msg);
     }
 
+    /// Title reads "<service> <what>", e.g. "ComfyUI crashed".
+    fn alert(&self, what: &str, body: String) {
+        let name = self.with(|s| s.cfg.name.clone());
+        self.ctx.send(UiEvent::Alert(Alert { title: format!("{name} {what}"), body }));
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         loop {
             let restart = sleep_opt(self.restart_at.as_ref().map(|r| r.0));
@@ -389,6 +409,14 @@ impl Actor {
                 _ = health => {
                     self.health_at = None;
                     self.spawn_probe();
+                }
+                _ = sleep_opt(self.stable_at) => {
+                    self.stable_at = None;
+                    if self.proc.is_some() && self.incident {
+                        self.incident = false;
+                        let stable = self.with(|s| s.cfg.watchdog.stable_after_sec);
+                        self.alert("recovered", format!("Running normally again for {} after the restart.", secs(stable)));
+                    }
                 }
             }
         }
@@ -505,6 +533,11 @@ impl Actor {
         }
         self.proc = Some(Proc { pid, job, started: Instant::now() });
         self.ever_started = true;
+        if self.incident {
+            // Announce recovery only once the restart has stayed up for a while.
+            let stable = self.with(|s| s.cfg.watchdog.stable_after_sec).max(5.0);
+            self.stable_at = Some(Instant::now() + Duration::from_secs_f64(stable));
+        }
 
         let (has_ready, health_on) = self.with(|s| {
             s.rt.pid = Some(pid);
@@ -566,6 +599,7 @@ impl Actor {
         let ran = p.started.elapsed();
         drop(p); // closes the job: anything the command left behind dies with it
         self.health_at = None;
+        self.stable_at = None;
         self.with(|s| {
             s.rt.pid = None;
             s.rt.last_exit = Some(LastExit { code, at: now_ms(), ran_ms: ran.as_millis() as u64 });
@@ -613,6 +647,12 @@ impl Actor {
                 format!("Exited with code {code}. The watchdog doesn't restart this service."),
                 if failed { "warn" } else { "info" },
             );
+            if failed {
+                self.alert(
+                    "crashed",
+                    format!("Exited with code {code} after {}. Its watchdog is off, so Kennel won't restart it.", dur(ran)),
+                );
+            }
         } else {
             if ran.as_secs_f64() >= w.stable_after_sec {
                 self.backoff_level = 0;
@@ -626,6 +666,15 @@ impl Actor {
                 .max(0.0);
             self.backoff_level += 1;
             self.sys(format!("Restarting in {} (attempt {})", secs(delay), self.backoff_level), "info");
+            if !self.incident {
+                self.incident = true;
+                let plan = if delay < 1.0 {
+                    "Restarting it now.".to_string()
+                } else {
+                    format!("Restarting it in {}.", secs(delay))
+                };
+                self.alert("crashed", format!("Exited with code {code} after {}. {plan}", dur(ran)));
+            }
             self.schedule(delay, State::Backoff, format!("Restarting in {}", secs(delay)), "watchdog restart".into(), true);
         }
     }
@@ -645,6 +694,11 @@ impl Actor {
             self.set_want(false);
             self.set_state(State::Failed, Some(format!("{n} crashes in {window}. The watchdog stopped retrying.")));
             self.sys(format!("Gave up after {n} crashes in {window}. Fix the cause, then reset."), "error");
+            self.incident = false;
+            self.alert(
+                "keeps crashing",
+                format!("{n} crashes in {window}, so Kennel stopped restarting it. Open Kennel to check the output, then reset."),
+            );
             return true;
         }
         false
@@ -659,6 +713,8 @@ impl Actor {
 
     fn stop(&mut self, waiter: Option<oneshot::Sender<()>>) {
         self.set_want(false);
+        self.incident = false;
+        self.stable_at = None;
         self.restart_after_exit = None;
         self.restart_at = None;
         self.port_retries = 0;
@@ -698,6 +754,7 @@ impl Actor {
 
     fn reset(&mut self) {
         self.backoff_level = 0;
+        self.incident = false;
         self.with(|s| s.crash_times.clear());
         if matches!(self.state(), State::Failed | State::Crashed | State::Exited | State::External) {
             self.set_state(State::Stopped, None);
@@ -737,6 +794,11 @@ impl Actor {
         if ok {
             if fails_before >= h.failures_before_restart {
                 self.sys("Health check recovered", "info");
+                // Only when we didn't restart it ourselves; restarts announce recovery via `stable_at`.
+                if self.incident && self.stable_at.is_none() {
+                    self.incident = false;
+                    self.alert("is responding again", "Health checks are passing again. No action was needed.".into());
+                }
             }
             self.with(|s| s.rt.health_fails = 0);
             if state == State::Starting && !has_ready {
@@ -755,6 +817,17 @@ impl Actor {
                 if state != State::Unhealthy {
                     self.set_state(State::Unhealthy, Some(format!("{fails} failed health checks: {err}")));
                     self.sys(format!("Health check failing ({err})"), "warn");
+                }
+                if !self.incident {
+                    self.incident = true;
+                    if h.restart_on_unhealthy {
+                        self.alert("stopped responding", format!("{fails} health checks in a row failed ({err}). Restarting it now."));
+                    } else {
+                        self.alert(
+                            "isn't responding",
+                            format!("{fails} health checks in a row failed ({err}). Automatic restart is off for this service. Open Kennel to restart it."),
+                        );
+                    }
                 }
                 if h.restart_on_unhealthy {
                     if self.register_crash() {
@@ -869,6 +942,7 @@ impl Supervisor {
             home: paths.home.clone(),
             exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             events: Mutex::new(VecDeque::new()),
+            notify_crashes: std::sync::atomic::AtomicBool::new(cfg.notify_crashes),
         });
         let services = cfg.services.into_iter().map(|c| spawn_service(c, ctx.clone())).collect();
         let sup = Arc::new(Supervisor {
@@ -887,6 +961,15 @@ impl Supervisor {
 
     pub fn get(&self, id: &str) -> Option<ServiceHandle> {
         self.handles().into_iter().find(|h| lock(&h.shared).cfg.id == id)
+    }
+
+    pub fn notify_crashes(&self) -> bool {
+        self.ctx.notify_crashes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_notify_crashes(&self, on: bool) -> Result<(), String> {
+        self.ctx.notify_crashes.store(on, Ordering::Relaxed);
+        self.save()
     }
 
     pub fn profiles(&self) -> Vec<Profile> {
@@ -930,6 +1013,7 @@ impl Supervisor {
         let inner = lock(&self.inner);
         let cfg = Config {
             app_name: inner.app_name.clone(),
+            notify_crashes: self.notify_crashes(),
             groups: inner.groups.clone(),
             profiles: inner.profiles.clone(),
             services: inner.services.iter().map(|h| h.cfg()).collect(),
@@ -957,6 +1041,40 @@ impl Supervisor {
                 lock(&self.inner).services.push(h);
             }
         }
+        self.save()
+    }
+
+    pub fn groups(&self) -> Vec<Group> {
+        lock(&self.inner).groups.clone()
+    }
+
+    pub fn rename_group(&self, id: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("A group needs a name".into());
+        }
+        {
+            let mut inner = lock(&self.inner);
+            match inner.groups.iter_mut().find(|g| g.id == id) {
+                Some(g) => g.name = name.to_string(),
+                // Groups referenced only by a service are implicit; renaming makes them real.
+                None => inner.groups.push(Group { id: id.to_string(), name: name.to_string() }),
+            }
+        }
+        self.save()
+    }
+
+    pub fn move_service(&self, id: &str, group: &str) -> Result<(), String> {
+        if !lock(&self.inner).groups.iter().any(|g| g.id == group) {
+            return Err("That group doesn't exist".into());
+        }
+        let h = self.get(id).ok_or("No such service")?;
+        let snap = {
+            let mut s = lock(&h.shared);
+            s.cfg.group = group.to_string();
+            s.snapshot()
+        };
+        self.ctx.send(UiEvent::Service(snap));
         self.save()
     }
 
@@ -1105,6 +1223,8 @@ fn spawn_service(cfg: ServiceCfg, ctx: Arc<Ctx>) -> ServiceHandle {
         port_retries: 0,
         ever_started: false,
         stop_waiters: Vec::new(),
+        incident: false,
+        stable_at: None,
     };
     spawn(actor.run(rx));
     ServiceHandle { shared, tx }

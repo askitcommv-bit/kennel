@@ -9,6 +9,9 @@ pub const DEFAULT_CONFIG: &str = include_str!("../config/services.json");
 pub struct Config {
     #[serde(default = "default_app_name")]
     pub app_name: String,
+    /// Windows notifications for crashes, hangs, give-ups and recoveries.
+    #[serde(default = "yes")]
+    pub notify_crashes: bool,
     #[serde(default)]
     pub groups: Vec<Group>,
     #[serde(default)]
@@ -19,6 +22,10 @@ pub struct Config {
 
 fn default_app_name() -> String {
     "Kennel".into()
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -34,7 +34,7 @@ const S = {
 const ICON = {
   play: '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></svg>',
   stop: '<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>',
-  restart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4.5V9h4.5"/></svg>',
+  restart: '<svg class="ico-line" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/></svg>',
   search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>',
   ext: '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
 };
@@ -178,10 +178,10 @@ function buildSide() {
     </div>`).join('');
 
   $('#groups').innerHTML = groupsInUse().map((g) => `
-    <section class="side-section">
-      <h3 class="side-h">${esc(g.name)}</h3>
+    <section class="side-section" data-group="${esc(g.id)}">
+      <h3 class="side-h" data-group="${esc(g.id)}" data-tip="${esc(g.name)}|Right-click to rename. Drag services here to move them.">${esc(g.name)}</h3>
       ${[...S.services.values()].filter((s) => s.cfg.group === g.id).map((s) => `
-        <div class="row" data-id="${esc(s.cfg.id)}" role="button" tabindex="0" data-tip="@svc">
+        <div class="row" data-id="${esc(s.cfg.id)}" role="button" tabindex="0" data-tip="@svc" draggable="true">
           <span class="dot"></span>
           <span class="name">${esc(s.cfg.name)}</span>
           <span class="tools">
@@ -254,8 +254,8 @@ function renderSys(sys) {
 
 // ---- navigation ------------------------------------------------------------
 
-function go(page, id, tab) {
-  if (S.dirty && !confirmLeave()) return;
+async function go(page, id, tab) {
+  if (S.dirty && !(await ask({ title: 'Discard unsaved changes?', body: 'Your edits to this service haven’t been saved.', ok: 'Discard', danger: true }))) return;
   S.dirty = false;
   const tabs = { service: ['output', 'activity', 'settings'], activity: ['events', 'output'] }[page];
   if (tabs && !tabs.includes(tab)) tab = page === 'service' ? S.lastSvcTab || 'output' : S.lastActTab || 'events';
@@ -269,7 +269,6 @@ function go(page, id, tab) {
   $('#main').focus({ preventScroll: true });
 }
 
-function confirmLeave() { return window.confirm('Discard unsaved changes?'); }
 
 function renderMain() {
   S.logView = null;
@@ -793,6 +792,261 @@ function collectForm(form) {
   return out;
 }
 
+// ---- dialog ----------------------------------------------------------------------
+// ask({ title, body, ok, danger, input, validate }) → true | entered text | null (cancelled)
+
+function ask({ title, body = '', ok = 'OK', danger = false, input = null, validate = null }) {
+  return new Promise((resolve) => {
+    hideTip();
+    closeCtx();
+    const prevFocus = document.activeElement;
+    const wrap = document.createElement('div');
+    wrap.className = 'backdrop';
+    wrap.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+      <h2 id="dlgTitle">${esc(title)}</h2>
+      ${body ? `<p>${body}</p>` : ''}
+      ${input ? `<label class="field"><span>${esc(input.label || '')}</span><input id="dlgInput" value="${esc(input.value || '')}" spellcheck="false"></label><div class="err" id="dlgErr" hidden></div>` : ''}
+      <div class="row-btns">
+        <button class="btn quiet" data-dlg="cancel">Cancel</button>
+        <button class="btn primary ${danger ? 'danger' : ''}" data-dlg="ok">${esc(ok)}</button>
+      </div>
+    </div>`;
+    document.body.appendChild(wrap);
+    const field = $('#dlgInput', wrap);
+    const done = (v) => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey, true);
+      prevFocus?.focus?.({ preventScroll: true });
+      resolve(v);
+    };
+    const submit = () => {
+      if (!field) return done(true);
+      const v = field.value.trim();
+      const err = validate ? validate(v) : (v ? null : 'This can’t be empty');
+      if (err) { const e = $('#dlgErr', wrap); e.textContent = err; e.hidden = false; field.focus(); return; }
+      done(v);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); }
+      if (e.key === 'Enter' && !e.target.matches('button[data-dlg="cancel"]')) { e.preventDefault(); submit(); }
+      if (e.key === 'Tab') {
+        // Keep focus inside the dialog.
+        const f = $$('input, button', wrap);
+        const i = f.indexOf(document.activeElement);
+        if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+        else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) done(null); });
+    wrap.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-dlg]');
+      if (!b) return;
+      e.stopPropagation();
+      if (b.dataset.dlg === 'ok') submit(); else done(null);
+    });
+    if (field) { field.focus(); field.select(); } else $('[data-dlg="ok"]', wrap).focus();
+  });
+}
+
+// ---- context menu ----------------------------------------------------------------
+// items: { label, run, hint, disabled } | { header } | 'sep'
+
+let ctxEl = null;
+function closeCtx() { ctxEl?.remove(); ctxEl = null; }
+
+function openCtx(x, y, items) {
+  closeCtx();
+  hideTip();
+  const actions = [];
+  ctxEl = document.createElement('div');
+  ctxEl.className = 'ctx';
+  ctxEl.innerHTML = `<div class="menu" role="menu">${items.map((it) => {
+    if (it === 'sep') return '<hr>';
+    if (it.header) return `<div class="menu-h">${esc(it.header)}</div>`;
+    actions.push(it.run);
+    return `<button role="menuitem" data-ctx="${actions.length - 1}" ${it.disabled ? 'disabled' : ''}>${esc(it.label)}${it.hint ? `<span class="hint">${esc(it.hint)}</span>` : ''}</button>`;
+  }).join('')}</div>`;
+  document.body.appendChild(ctxEl);
+  const m = ctxEl.firstElementChild;
+  m.style.position = 'fixed';
+  m.style.top = `${Math.min(y, innerHeight - m.offsetHeight - 8)}px`;
+  m.style.left = `${Math.min(x, innerWidth - m.offsetWidth - 8)}px`;
+  m.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ctx]');
+    if (!b || b.disabled) return;
+    e.stopPropagation();
+    closeCtx();
+    actions[Number(b.dataset.ctx)]?.();
+  });
+  m.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+}
+
+document.addEventListener('mousedown', (e) => { if (ctxEl && !ctxEl.contains(e.target)) closeCtx(); });
+document.addEventListener('keydown', (e) => {
+  if (!ctxEl) return;
+  if (e.key === 'Escape') closeCtx();
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const b = $$('button:not(:disabled)', ctxEl);
+    const i = b.indexOf(document.activeElement);
+    b[(i + (e.key === 'ArrowDown' ? 1 : -1) + b.length) % b.length]?.focus();
+  }
+});
+window.addEventListener('blur', closeCtx);
+window.addEventListener('resize', closeCtx);
+
+// ---- groups: rename and move ------------------------------------------------------
+
+function groupName(id) { return S.groups.find((g) => g.id === id)?.name || id || 'Other'; }
+
+async function renameGroup(id) {
+  const current = groupName(id);
+  const v = await ask({
+    title: 'Rename group',
+    body: `Services in <b>${esc(current)}</b> stay where they are; only the label changes.`,
+    input: { label: 'Group name', value: current },
+    ok: 'Rename',
+    validate: (val) => (!val ? 'A group needs a name'
+      : S.groups.some((g) => g.id !== id && g.name.toLowerCase() === val.toLowerCase()) ? 'Another group already has that name' : null),
+  });
+  if (v == null || v === current) return;
+  call('rename_group', { id, name: v }).catch(() => {});
+}
+
+async function moveService(id, group) {
+  const s = svc(id);
+  if (!s || s.cfg.group === group) return;
+  const yes = await ask({
+    title: 'Move service',
+    body: `Move <b>${esc(s.cfg.name)}</b> from ${esc(groupName(s.cfg.group))} to <b>${esc(groupName(group))}</b>? It keeps running; only where it's listed changes.`,
+    ok: 'Move',
+  });
+  if (yes) call('move_service', { id, group }).catch(() => {});
+}
+
+function serviceMenu(id, x, y) {
+  const s = svc(id);
+  if (!s) return;
+  const active = ACTIVE.includes(s.rt.state);
+  openCtx(x, y, [
+    { header: s.cfg.name },
+    active ? { label: 'Stop', run: () => act(id, 'stop') } : { label: 'Start', run: () => act(id, 'start') },
+    { label: 'Restart', run: () => act(id, 'restart') },
+    { label: 'Open output', run: () => go('service', id, 'output') },
+    { label: 'Settings', run: () => go('service', id, 'settings') },
+    'sep',
+    { label: 'Duplicate…', run: () => duplicateService(id) },
+    { label: 'Remove…', run: () => removeService(id) },
+  ]);
+}
+
+function uniqueId(base) {
+  const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'service';
+  let id = slug;
+  for (let i = 2; S.services.has(id); i++) id = `${slug}-${i}`;
+  return id;
+}
+
+async function duplicateService(id) {
+  const s = svc(id);
+  if (!s) return;
+  const taken = (v) => [...S.services.values()].some((o) => o.cfg.name.toLowerCase() === v.toLowerCase());
+  let suggestion = `${s.cfg.name} copy`;
+  for (let i = 2; taken(suggestion); i++) suggestion = `${s.cfg.name} copy ${i}`;
+  const portNote = s.cfg.port
+    ? ` It uses port ${s.cfg.port} like the original, so change that in Settings before running both.`
+    : '';
+  const newName = await ask({
+    title: `Duplicate ${s.cfg.name}`,
+    body: `Creates a stopped copy with the same command and watchdog settings, in the same group.${esc(portNote)}`,
+    input: { label: 'Name', value: suggestion },
+    ok: 'Duplicate',
+    validate: (v) => (!v ? 'A service needs a name' : taken(v) ? 'Another service already has that name' : null),
+  });
+  if (newName == null) return;
+  const cfg = { ...structuredClone(s.cfg), id: uniqueId(newName), name: newName, autostart: false };
+  try {
+    await invoke('save_service', { cfg, create: true });
+    // The backend's snapshot may land after this resolves; show the new row right away.
+    if (!svc(cfg.id)) {
+      S.services.set(cfg.id, { cfg, rt: { state: 'stopped', restarts: 0, runs: 0, recentCrashes: 0, health: null } });
+      buildSide();
+    }
+    go('service', cfg.id, 'settings');
+  } catch (e) {
+    toast('Couldn’t duplicate', String(e));
+  }
+}
+
+async function removeService(id) {
+  const s = svc(id);
+  if (!s) return;
+  const running = ACTIVE.includes(s.rt.state);
+  const yes = await ask({
+    title: `Remove ${s.cfg.name}?`,
+    body: `${running ? 'It will be stopped and ' : 'It will be '}removed from Kennel and from any stacks. Its log file stays on disk.`,
+    ok: 'Remove',
+    danger: true,
+  });
+  if (!yes) return;
+  try {
+    await invoke('delete_service', { id });
+    if (S.view.id === id) { S.dirty = false; go('overview'); }
+  } catch (e) {
+    toast('Couldn’t remove', String(e));
+  }
+}
+
+document.addEventListener('contextmenu', (e) => {
+  // Keep the native menu (copy/paste) where text matters; elsewhere use ours or none.
+  if (e.target.closest('input, textarea, .log, .cmdline')) return;
+  e.preventDefault();
+  const head = e.target.closest('.side-h[data-group]');
+  if (head) {
+    openCtx(e.clientX, e.clientY, [
+      { header: groupName(head.dataset.group) },
+      { label: 'Rename group…', run: () => renameGroup(head.dataset.group) },
+    ]);
+    return;
+  }
+  const row = e.target.closest('#groups .row[data-id], .trow[data-open]');
+  if (row) serviceMenu(row.dataset.id || row.dataset.open, e.clientX, e.clientY);
+});
+
+// Drag a service row onto another group in the sidebar.
+let dragId = null;
+document.addEventListener('dragstart', (e) => {
+  const row = e.target.closest?.('#groups .row[data-id]');
+  if (!row) return;
+  dragId = row.dataset.id;
+  row.classList.add('dragging');
+  hideTip();
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', dragId);
+});
+document.addEventListener('dragend', () => {
+  dragId = null;
+  $$('.row.dragging').forEach((r) => r.classList.remove('dragging'));
+  $$('.side-section.drop').forEach((s) => s.classList.remove('drop'));
+});
+document.addEventListener('dragover', (e) => {
+  const sec = dragId && e.target.closest('#groups .side-section');
+  $$('.side-section.drop').forEach((s) => s !== sec && s.classList.remove('drop'));
+  if (!sec || sec.dataset.group === svc(dragId)?.cfg.group) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  sec.classList.add('drop');
+});
+document.addEventListener('drop', (e) => {
+  const sec = dragId && e.target.closest('#groups .side-section');
+  if (!sec) return;
+  e.preventDefault();
+  const id = dragId;
+  sec.classList.remove('drop');
+  moveService(id, sec.dataset.group);
+});
+
 // ---- tooltips ------------------------------------------------------------------
 // `data-tip="Title|Body"` or `data-tip="Body"`; `@svc`, `@stack`, `@sentence` resolve live.
 // Icon buttons fall back to their aria-label. Shown after a short delay, on hover or keyboard focus.
@@ -958,21 +1212,31 @@ document.addEventListener('click', (e) => {
   if (cmd) {
     menu.hidden = true;
     const c = cmd.dataset.cmd;
-    if (c === 'stop-all' && confirm('Stop every running service?')) call('stop_all').catch(() => {});
+    if (c === 'stop-all') {
+      ask({ title: 'Stop all services?', body: 'Every service Kennel is running will be stopped. The watchdog won’t restart them.', ok: 'Stop all', danger: true })
+        .then((yes) => yes && call('stop_all').catch(() => {}));
+    }
     if (c === 'reveal-config') call('reveal', { what: 'config' }).catch(() => {});
     if (c === 'reveal-logs') call('reveal', { what: 'logs' }).catch(() => {});
     if (c === 'autostart') {
       const on = cmd.getAttribute('aria-checked') !== 'true';
       call('set_autostart', { on }).then(setAutostart).catch(() => {});
     }
-    if (c === 'quit' && confirm('Stop all services and quit Kennel?')) call('quit').catch(() => {});
+    if (c === 'notify') {
+      const on = cmd.getAttribute('aria-checked') !== 'true';
+      call('set_notify', { on }).then((v) => cmd.setAttribute('aria-checked', String(!!v))).catch(() => {});
+    }
+    if (c === 'quit') {
+      ask({ title: 'Quit Kennel?', body: 'All services are stopped first. To keep them running, close the window instead; Kennel stays in the tray.', ok: 'Quit', danger: true })
+        .then((yes) => yes && call('quit').catch(() => {}));
+    }
     return;
   }
   if (t.id === 'discard') { S.dirty = false; renderService(); return; }
   if (t.id === 'delete') {
-    if (confirm(`Delete "${name(S.view.id)}"? It will be stopped and removed from the config.`)) {
-      call('delete_service', { id: S.view.id }).then(() => go('overview')).catch(() => {});
-    }
+    const id = S.view.id;
+    ask({ title: `Delete ${name(id)}?`, body: 'It will be stopped and removed from the config. Its log file stays on disk.', ok: 'Delete', danger: true })
+      .then((yes) => yes && call('delete_service', { id }).then(() => { S.dirty = false; go('overview'); }).catch(() => {}));
   }
 });
 
@@ -1050,7 +1314,11 @@ function onService(snap) {
   S.services.set(id, snap);
   if (!prev || prev.cfg.name !== snap.cfg.name || prev.cfg.group !== snap.cfg.group) buildSide();
   else updateSide();
-  if (!prev || prev.rt.state !== snap.rt.state) refreshOverviewSoon();
+  if (!prev || prev.rt.state !== snap.rt.state || prev.cfg.group !== snap.cfg.group) refreshOverviewSoon();
+  if (prev && prev.cfg.group !== snap.cfg.group && S.view.page === 'service' && S.view.id === id) {
+    const crumb = $('.crumb');
+    if (crumb) crumb.textContent = groupName(snap.cfg.group);
+  }
   if (S.view.page === 'service' && S.view.id === id) {
     const key = `${snap.rt.state}|${['failed', 'crashed', 'external'].includes(snap.rt.state) || snap.rt.recentCrashes > 0}`;
     if ($('#titleRow')?.dataset.key !== key) renderTitle();
@@ -1062,7 +1330,6 @@ function onEvent(ev) {
   S.events.push(ev);
   if (S.events.length > 600) S.events.shift();
   if (ev.level !== 'info' && S.view.page !== 'activity') S.unseen++;
-  if (ev.level === 'error') toast(name(ev.id), ev.msg, () => ev.id && go('service', ev.id, 'activity'));
   const body = $('#tabBody');
   if (body?.dataset.events && (body.dataset.events === '*' || body.dataset.events === ev.id)) {
     renderEventsInto(body, body.dataset.events === '*' ? null : body.dataset.events);
@@ -1115,8 +1382,15 @@ listen('event', onEvent);
 listen('system', renderSys);
 listen('reload', () => { S.dirty = false; boot(); });
 listen('autostart', setAutostart);
+listen('groups', (groups) => {
+  S.groups = groups;
+  buildSide();
+  if (S.view.page === 'overview') renderOverview();
+  else if (S.view.page === 'service') { const c = $('.crumb'); if (c) c.textContent = groupName(svc(S.view.id)?.cfg.group); }
+});
 boot();
 invoke('get_autostart').then(setAutostart).catch(() => {});
+invoke('get_notify').then((on) => $('[data-cmd="notify"]')?.setAttribute('aria-checked', String(!!on))).catch(() => {});
 
 function setAutostart(on) {
   $('[data-cmd="autostart"]')?.setAttribute('aria-checked', String(!!on));
