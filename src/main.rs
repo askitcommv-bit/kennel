@@ -14,10 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use supervisor::{lock, LogLine, Msg, Overview, Supervisor, UiEvent, CREATE_NO_WINDOW};
 use system::{Sampler, SystemStats};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_notification::NotificationExt;
+
+/// Passed by the Windows startup entry: boot straight into the tray.
+const HIDDEN_ARG: &str = "--hidden";
 use tokio::sync::mpsc;
 
 pub fn now_ms() -> u64 {
@@ -35,6 +39,21 @@ where
 type Sup<'a> = State<'a, Arc<Supervisor>>;
 struct Stats(Mutex<SystemStats>);
 struct Home(std::path::PathBuf);
+struct AutostartItem(CheckMenuItem<Wry>);
+
+/// Adds or removes Kennel's entry under HKCU\...\Run and keeps the tray and UI in sync.
+fn apply_autostart(app: &AppHandle, on: bool) -> Result<bool, String> {
+    let al = app.autolaunch();
+    if al.is_enabled().map_err(|e| e.to_string())? != on {
+        if on { al.enable() } else { al.disable() }.map_err(|e| e.to_string())?;
+    }
+    let now = al.is_enabled().map_err(|e| e.to_string())?;
+    if let Some(item) = app.try_state::<AutostartItem>() {
+        let _ = item.0.set_checked(now);
+    }
+    let _ = app.emit("autostart", now);
+    Ok(now)
+}
 
 // ---- commands -----------------------------------------------------------
 
@@ -128,6 +147,16 @@ fn reveal(home: State<Home>, what: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
+    apply_autostart(&app, on)
+}
+
+#[tauri::command]
 async fn quit(app: AppHandle, sup: Sup<'_>) -> Result<(), String> {
     sup.stop_all().await;
     app.exit(0);
@@ -196,10 +225,13 @@ fn build_tray(app: &tauri::App, sup: &Arc<Supervisor>) -> tauri::Result<()> {
     let refs: Vec<&dyn tauri::menu::IsMenuItem<_>> = items.iter().map(|i| i as &dyn tauri::menu::IsMenuItem<_>).collect();
     let stacks = Submenu::with_items(app, "Start stack", true, &refs)?;
     let stop = MenuItem::with_id(app, "stop-all", "Stop all services", true, None::<&str>)?;
+    let enabled = app.autolaunch().is_enabled().unwrap_or(false);
+    let autostart = CheckMenuItem::with_id(app, "autostart", "Start with Windows", true, enabled, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Kennel", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &sep, &stacks, &stop, &sep2, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &sep, &stacks, &stop, &sep2, &autostart, &quit])?;
+    app.manage(AutostartItem(autostart));
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("window icon"))
@@ -213,6 +245,13 @@ fn build_tray(app: &tauri::App, sup: &Arc<Supervisor>) -> tauri::Result<()> {
                 "show" => show_main(app),
                 "stop-all" => {
                     spawn(async move { sup.stop_all().await });
+                }
+                "autostart" => {
+                    // The menu flips its own checkmark on click; make the registry match it.
+                    let want = app.state::<AutostartItem>().0.is_checked().unwrap_or(false);
+                    if let Err(e) = apply_autostart(app, want) {
+                        let _ = app.notification().builder().title("Start with Windows").body(&e).show();
+                    }
                 }
                 "quit" => {
                     let app = app.clone();
@@ -249,6 +288,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![HIDDEN_ARG])))
         .setup(|app| {
             let paths = Paths::resolve()?;
             let (tx, rx) = mpsc::unbounded_channel();
@@ -272,6 +312,10 @@ fn main() {
 
             build_tray(app, &sup)?;
             sup.autostart();
+            // The window starts hidden (tauri.conf.json) so a login launch never flashes it.
+            if !std::env::args().any(|a| a == HIDDEN_ARG) {
+                show_main(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -302,6 +346,8 @@ fn main() {
             delete_service,
             open_url,
             reveal,
+            get_autostart,
+            set_autostart,
             quit
         ])
         .run(tauri::generate_context!())

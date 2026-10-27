@@ -167,11 +167,11 @@ function groupsInUse() {
 
 function buildSide() {
   $('#stacks').innerHTML = S.profiles.map((p) => `
-    <div class="row" data-pid="${esc(p.id)}" title="${esc(p.description || '')}">
+    <div class="row" data-pid="${esc(p.id)}" data-tip="@stack">
       <span class="name">${esc(p.name)}</span>
       <span class="tools">
-        <button class="icon-btn" data-pact="start" aria-label="Start ${esc(p.name)}">${ICON.play}</button>
-        <button class="icon-btn" data-pact="stop" aria-label="Stop ${esc(p.name)}">${ICON.stop}</button>
+        <button class="icon-btn" data-pact="start" aria-label="Start ${esc(p.name)}" data-tip="Start ${esc(p.name)}|Starts every service in this stack, dependencies first">${ICON.play}</button>
+        <button class="icon-btn" data-pact="stop" aria-label="Stop ${esc(p.name)}" data-tip="Stop ${esc(p.name)}|Stops every service in this stack">${ICON.stop}</button>
       </span>
       <span class="aside"></span>
       <span class="stack-bar"><i></i></span>
@@ -181,12 +181,12 @@ function buildSide() {
     <section class="side-section">
       <h3 class="side-h">${esc(g.name)}</h3>
       ${[...S.services.values()].filter((s) => s.cfg.group === g.id).map((s) => `
-        <div class="row" data-id="${esc(s.cfg.id)}" role="button" tabindex="0">
+        <div class="row" data-id="${esc(s.cfg.id)}" role="button" tabindex="0" data-tip="@svc">
           <span class="dot"></span>
           <span class="name">${esc(s.cfg.name)}</span>
           <span class="tools">
             <button class="icon-btn" data-act="toggle"></button>
-            <button class="icon-btn" data-act="restart" aria-label="Restart">${ICON.restart}</button>
+            <button class="icon-btn" data-act="restart" aria-label="Restart" data-tip="Restart|Stops the process tree and starts it again">${ICON.restart}</button>
           </span>
           <span class="aside"></span>
         </div>`).join('')}
@@ -209,6 +209,9 @@ function updateSide() {
       t.dataset.on = on;
       t.innerHTML = on === 'true' ? ICON.stop : ICON.play;
       t.setAttribute('aria-label', on === 'true' ? 'Stop' : 'Start');
+      t.dataset.tip = on === 'true'
+        ? 'Stop|Ends the process and everything it started'
+        : 'Start|Starts its dependencies first, then this service';
     }
     row.classList.toggle('sel', S.view.page === 'service' && S.view.id === s.cfg.id);
   }
@@ -230,18 +233,23 @@ function updateSide() {
 
 function renderSys(sys) {
   if (!sys) return;
-  const meter = (label, value, pct, hot) =>
-    `<div class="meter${hot ? ' hot' : ''}"><div class="lbl">${label}<b>${value}</b></div><div class="bar"><i style="width:${Math.max(0, Math.min(100, pct))}%"></i></div></div>`;
+  const meter = (label, value, pct, hot, tip) =>
+    `<div class="meter${hot ? ' hot' : ''}" data-tip="${esc(tip)}"><div class="lbl">${label}<b>${value}</b></div><div class="bar"><i style="width:${Math.max(0, Math.min(100, pct))}%"></i></div></div>`;
+  const gb = (b) => (b / 2 ** 30).toFixed(1);
   const m = [];
-  m.push(meter('CPU', sys.cpu == null ? '–' : sys.cpu + '%', sys.cpu || 0, sys.cpu > 90));
-  m.push(meter('RAM', `${(sys.memUsed / 2 ** 30).toFixed(0)}/${(sys.memTotal / 2 ** 30).toFixed(0)} GB`, (100 * sys.memUsed) / (sys.memTotal || 1), sys.memUsed / sys.memTotal > 0.9));
+  m.push(meter('CPU', sys.cpu == null ? '–' : sys.cpu + '%', sys.cpu || 0, sys.cpu > 90,
+    `Processor|${sys.cpu ?? '–'}% busy across all cores`));
+  m.push(meter('RAM', `${(sys.memUsed / 2 ** 30).toFixed(0)}/${(sys.memTotal / 2 ** 30).toFixed(0)} GB`, (100 * sys.memUsed) / (sys.memTotal || 1), sys.memUsed / sys.memTotal > 0.9,
+    `Memory|${gb(sys.memUsed)} GB of ${gb(sys.memTotal)} GB in use`));
   const g = sys.gpus?.[0];
   if (g) {
-    m.push(meter('GPU', `${g.util}% · ${g.temp}°`, g.util, g.temp > 82));
-    m.push(meter('VRAM', `${(g.memUsed / 1024).toFixed(1)}/${Math.round(g.memTotal / 1024)} GB`, (100 * g.memUsed) / g.memTotal, g.memUsed / g.memTotal > 0.94));
+    m.push(meter('GPU', `${g.util}% · ${g.temp}°`, g.util, g.temp > 82,
+      `${g.name}|${g.util}% load, ${g.temp}°C. Turns amber above 82°C.`));
+    m.push(meter('VRAM', `${(g.memUsed / 1024).toFixed(1)}/${Math.round(g.memTotal / 1024)} GB`, (100 * g.memUsed) / g.memTotal, g.memUsed / g.memTotal > 0.94,
+      `Video memory|${(g.memUsed / 1024).toFixed(2)} GB of ${(g.memTotal / 1024).toFixed(1)} GB used by ComfyUI, llama.cpp and anything else on the GPU`));
   }
   $('#sys').innerHTML = m.join('');
-  $('#sys').title = g ? g.name : '';
+  refreshTip();
 }
 
 // ---- navigation ------------------------------------------------------------
@@ -293,11 +301,11 @@ function renderOverview() {
     const [text] = sentence(s);
     const bad = ['failed', 'crashed'].includes(s.rt.state);
     const button = bad
-      ? `<button class="btn" data-act="reset" data-id="${esc(s.cfg.id)}">Reset</button>`
-      : `<button class="btn" data-act="restart" data-id="${esc(s.cfg.id)}">Restart now</button>`;
+      ? `<button class="btn" data-act="reset" data-id="${esc(s.cfg.id)}" data-tip="Reset|Clears the crash history so the watchdog will try again. Start it once you've fixed the cause.">Reset</button>`
+      : `<button class="btn" data-act="restart" data-id="${esc(s.cfg.id)}" data-tip="Restart now|Skips the remaining wait">Restart now</button>`;
     return `<div class="notice ${bad ? 'bad' : ''}">
       <div class="body"><b>${esc(s.cfg.name)}</b><p data-live="sentence" data-id="${esc(s.cfg.id)}">${esc(text)}</p></div>
-      <button class="btn quiet" data-open="${esc(s.cfg.id)}">View output</button>${button}
+      <button class="btn quiet" data-open="${esc(s.cfg.id)}" data-tip="Open this service's output to see what went wrong">View output</button>${button}
     </div>`;
   });
   if (outside.length) {
@@ -333,12 +341,13 @@ function overviewRow(s) {
   const uptime = rt.pid && rt.startedAt ? `<span data-since="${rt.startedAt}">${dur(Date.now() - rt.startedAt)}</span>` : '–';
   return `<div class="trow" data-open="${esc(cfg.id)}" tabindex="0">
     <span class="svc"><span class="dot" data-s="${rt.state}"></span><span>${esc(cfg.name)}</span></span>
-    <span class="st ${cls}" data-live="short" data-id="${esc(cfg.id)}">${esc(text)}</span>
+    <span class="st ${cls}" data-live="short" data-id="${esc(cfg.id)}" data-tip="@sentence">${esc(text)}</span>
     <span class="muted">${uptime}</span>
-    <span class="muted">${rt.restarts || '–'}</span>
+    <span class="muted" data-tip="Restarts this session|Watchdog and manual restarts since Kennel opened">${rt.restarts || '–'}</span>
     <span class="go">
-      <button class="icon-btn" data-act="${active ? 'stop' : 'start'}" data-id="${esc(cfg.id)}" aria-label="${active ? 'Stop' : 'Start'}">${active ? ICON.stop : ICON.play}</button>
-      <button class="icon-btn" data-act="restart" data-id="${esc(cfg.id)}" aria-label="Restart">${ICON.restart}</button>
+      <button class="icon-btn" data-act="${active ? 'stop' : 'start'}" data-id="${esc(cfg.id)}" aria-label="${active ? 'Stop' : 'Start'}"
+        data-tip="${active ? 'Stop|Ends the process and everything it started' : 'Start|Starts its dependencies first, then this service'}">${active ? ICON.stop : ICON.play}</button>
+      <button class="icon-btn" data-act="restart" data-id="${esc(cfg.id)}" aria-label="Restart" data-tip="Restart|Stops the process tree and starts it again">${ICON.restart}</button>
     </span>
   </div>`;
 }
@@ -377,7 +386,7 @@ function renderService() {
       <div class="title-row" id="titleRow"></div>
       <p class="status-line" id="statusLine"></p>
       <div class="stats" id="stats"></div>
-      <div class="cmdline" title="${esc(s.cfg.command)}">${s.cfg.cwd ? esc(s.cfg.cwd) + '&gt; ' : '&gt; '}${esc(s.cfg.command)}</div>
+      <div class="cmdline" data-tip="${esc(`Command|${s.cfg.command}${s.cfg.cwd ? `\nRuns in ${s.cfg.cwd}` : ''}`)}">${s.cfg.cwd ? esc(s.cfg.cwd) + '&gt; ' : '&gt; '}${esc(s.cfg.command)}</div>
     </div>
     <nav class="tabs" role="tablist">
       ${['output', 'activity', 'settings'].map((t) => `<button role="tab" data-tab="${t}" class="${t === tab ? 'sel' : ''}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
@@ -404,12 +413,12 @@ function renderTitle() {
     <span class="dot" data-s="${rt.state}"></span>
     <h1>${esc(cfg.name)}</h1>
     <div class="actions">
-      ${cfg.url ? `<button class="btn quiet" data-url="${esc(cfg.url)}">${ICON.ext} Open</button>` : ''}
-      ${resettable ? `<button class="btn quiet" data-act="reset" data-id="${esc(cfg.id)}" title="Clear the crash history">Reset</button>` : ''}
-      <button class="btn" data-act="restart" data-id="${esc(cfg.id)}">Restart</button>
+      ${cfg.url ? `<button class="btn quiet" data-url="${esc(cfg.url)}" data-tip="Open ${esc(cfg.url)} in your browser">${ICON.ext} Open</button>` : ''}
+      ${resettable ? `<button class="btn quiet" data-act="reset" data-id="${esc(cfg.id)}" data-tip="Reset|Clears the crash history so the watchdog starts counting from zero">Reset</button>` : ''}
+      <button class="btn" data-act="restart" data-id="${esc(cfg.id)}" data-tip="Restart|Stops the process tree and starts it again">Restart</button>
       ${active
-        ? `<button class="btn" data-act="stop" data-id="${esc(cfg.id)}">Stop</button>`
-        : `<button class="btn primary" data-act="start" data-id="${esc(cfg.id)}">Start</button>`}
+        ? `<button class="btn" data-act="stop" data-id="${esc(cfg.id)}" data-tip="Stop|Ends the process and everything it started. The watchdog won't bring it back.">Stop</button>`
+        : `<button class="btn primary" data-act="start" data-id="${esc(cfg.id)}" data-tip="Start|Starts its dependencies first, then this service">Start</button>`}
     </div>`;
   el.dataset.key = `${rt.state}|${resettable}`;
 }
@@ -426,24 +435,33 @@ function renderLive() {
 
   const loop = cfg.watchdog.mode === 'loop';
   let first;
-  if (rt.pid && rt.startedAt) first = [loop ? 'This run' : 'Uptime', dur(now - rt.startedAt)];
-  else if (rt.lastExit) first = ['Last run', `${dur(rt.lastExit.ranMs)} <small>· code ${rt.lastExit.code}</small>`];
-  else first = ['Uptime', '–'];
+  if (rt.pid && rt.startedAt) {
+    first = [loop ? 'This run' : 'Uptime', dur(now - rt.startedAt), '',
+      `${loop ? 'This run' : 'Uptime'}|Started at ${clock(rt.startedAt)}${rt.pid ? ` · process ID ${rt.pid}` : ''}`];
+  } else if (rt.lastExit) {
+    first = ['Last run', `${dur(rt.lastExit.ranMs)} <small>· code ${rt.lastExit.code}</small>`, '',
+      `Last run|Ran for ${dur(rt.lastExit.ranMs)} and ended ${ago(rt.lastExit.at)} with exit code ${rt.lastExit.code}${rt.lastExit.code === 0 ? ' (clean)' : ''}`];
+  } else first = ['Uptime', '–', '', 'Uptime|Not started since Kennel opened'];
   const restarts = loop
-    ? ['Runs', `${rt.runs}${rt.recentCrashes ? ` <small>· ${plural(rt.recentCrashes, 'failure')}</small>` : ''}`]
-    : ['Restarts', `${rt.restarts}${rt.recentCrashes ? ` <small>· ${plural(rt.recentCrashes, 'recent crash', 'recent crashes')}</small>` : ''}`];
-  let health = ['Health', '<small>Not checked</small>', ''];
+    ? ['Runs', `${rt.runs}${rt.recentCrashes ? ` <small>· ${plural(rt.recentCrashes, 'failure')}</small>` : ''}`, '',
+      `Runs|Completed runs since Kennel opened. Failures count toward the give-up limit of ${cfg.watchdog.maxRestarts || '∞'} in ${secs(cfg.watchdog.windowSec)}.`]
+    : ['Restarts', `${rt.restarts}${rt.recentCrashes ? ` <small>· ${plural(rt.recentCrashes, 'recent crash', 'recent crashes')}</small>` : ''}`, '',
+      `Restarts|Watchdog and manual restarts since Kennel opened. ${cfg.watchdog.maxRestarts ? `The watchdog gives up after ${plural(cfg.watchdog.maxRestarts, 'crash', 'crashes')} within ${secs(cfg.watchdog.windowSec)}.` : 'The watchdog never gives up on this one.'}`];
+  let health = ['Health', '<small>Not checked</small>', '', 'Health|No health check configured. Add one in Settings to catch hangs.'];
   if (cfg.health.type !== 'none') {
     const h = rt.health;
-    health = !h ? ['Health', '–', '']
-      : h.ok ? ['Health', `Healthy <small>· ${h.ms} ms</small>`, '']
-        : ['Health', `${esc(h.error)}${rt.healthFails ? ` <small>· ${rt.healthFails}×</small>` : ''}`, 'warn'];
+    const what = cfg.health.type === 'http' ? `GET ${cfg.health.url}` : `port ${cfg.health.port || cfg.port}`;
+    const tip = `Health|Checks ${what} every ${secs(cfg.health.intervalSec)}${h ? `. Last check ${ago(h.at)}.` : '.'}`;
+    health = !h ? ['Health', '–', '', tip]
+      : h.ok ? ['Health', `Healthy <small>· ${h.ms} ms</small>`, '', tip]
+        : ['Health', `${esc(h.error)}${rt.healthFails ? ` <small>· ${rt.healthFails}×</small>` : ''}`, 'warn', tip];
   }
-  const wd = ['Watchdog', esc(watchdogLabel(cfg.watchdog)), rt.state === 'failed' ? 'bad' : ''];
+  const wd = ['Watchdog', esc(watchdogLabel(cfg.watchdog)), rt.state === 'failed' ? 'bad' : '',
+    `Watchdog|${explainWatchdog(cfg.watchdog).replace(/<[^>]+>/g, '')}`];
   const stats = $('#stats');
   if (stats) {
     stats.innerHTML = [first, restarts, health, wd]
-      .map(([k, v, c]) => `<div class="stat"><div class="k">${k}</div><div class="v ${c || ''}">${v}</div></div>`).join('');
+      .map(([k, v, c, tip]) => `<div class="stat" data-tip="${esc(tip)}"><div class="k">${k}</div><div class="v ${c || ''}">${v}</div></div>`).join('');
   }
 }
 
@@ -480,7 +498,7 @@ function renderEventsInto(el, id) {
     <div class="events">${evs.length ? evs.map((e) => `
       <div class="ev ${e.level}">
         <span class="ts">${clock(e.t)}</span>
-        ${id ? '<span></span>' : `<button class="who" ${e.id ? `data-open="${esc(e.id)}"` : ''}>${esc(name(e.id))}</button>`}
+        ${id ? '<span></span>' : `<button class="who" ${e.id ? `data-open="${esc(e.id)}" data-tip="Open ${esc(name(e.id))}"` : ''}>${esc(name(e.id))}</button>`}
         <span class="msg"><span class="lvl"></span>${esc(e.msg)}</span>
       </div>`).join('') : '<div class="empty">Nothing has happened yet. Starts, crashes and restarts appear here.</div>'}
     </div>`;
@@ -493,11 +511,11 @@ function mountLog(container, source) {
   container.innerHTML = `
     <div class="log-tools">
       <label class="search">${ICON.search}<input type="search" id="filter" placeholder="Filter output" value="${esc(S.opts.filter)}" spellcheck="false"></label>
-      <button class="chip" data-opt="problems" aria-pressed="${S.opts.problems}">Problems only</button>
+      <button class="chip" data-opt="problems" aria-pressed="${S.opts.problems}" data-tip="Problems only|Shows only errors, exceptions, tracebacks and watchdog warnings">Problems only</button>
       <span class="spacer"></span>
-      <button class="chip" data-opt="time" aria-pressed="${S.opts.time}">Timestamps</button>
-      <button class="chip" data-opt="wrap" aria-pressed="${S.opts.wrap}">Wrap</button>
-      ${source === '*' ? '' : '<button class="chip" data-opt="clear">Clear</button>'}
+      <button class="chip" data-opt="time" aria-pressed="${S.opts.time}" data-tip="Show the time each line arrived">Timestamps</button>
+      <button class="chip" data-opt="wrap" aria-pressed="${S.opts.wrap}" data-tip="Wrap long lines instead of scrolling sideways">Wrap</button>
+      ${source === '*' ? '' : '<button class="chip" data-opt="clear" data-tip="Clear this view|The log file on disk is kept">Clear</button>'}
     </div>
     <div class="log-wrap">
       <div class="log ${S.opts.time ? '' : 'no-time'} ${S.opts.wrap ? 'wrap' : ''}" id="log" tabindex="0"></div>
@@ -650,8 +668,8 @@ function input(label, path, value, o = {}) {
 }
 
 function seg(name, value, options) {
-  return `<div class="seg" role="radiogroup">${options.map(([v, l]) =>
-    `<label><input type="radio" name="${name}" value="${v}" ${value === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
+  return `<div class="seg" role="radiogroup">${options.map(([v, l, tip]) =>
+    `<label ${tip ? `data-tip="${esc(tip)}"` : ''}><input type="radio" name="${name}" value="${v}" ${value === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
 }
 
 function renderForm(el, s, isNew = false) {
@@ -677,7 +695,12 @@ function renderForm(el, s, isNew = false) {
     <section class="fsec">
       <h3>When it stops</h3>
       <p class="lead">How the watchdog treats this process.</p>
-      ${seg('watchdog.mode', w.mode, [['always', 'Always restart'], ['on-failure', 'On failure'], ['loop', 'Loop'], ['never', 'Off']])}
+      ${seg('watchdog.mode', w.mode, [
+        ['always', 'Always restart', 'Always restart|For servers and tunnels: restart whenever it stops, for any reason'],
+        ['on-failure', 'On failure', 'On failure|Restart only after a crash (non-zero exit code); leave clean exits alone'],
+        ['loop', 'Loop', 'Loop|For workers that do one job and exit: run again after a short pause'],
+        ['never', 'Off', 'Off|Run once and report how it ended'],
+      ])}
       <div class="explain" id="explain"></div>
       <div class="grid three">
         ${input('Pause between runs', 'watchdog.loopDelaySec', w.loopDelaySec, { type: 'number', unit: 's', show: 'loop' })}
@@ -692,7 +715,11 @@ function renderForm(el, s, isNew = false) {
     <section class="fsec">
       <h3>Health check</h3>
       <p class="lead">Catches a process that is still running but has stopped responding.</p>
-      ${seg('health.type', h.type, [['none', 'None'], ['tcp', 'Port open'], ['http', 'HTTP request']])}
+      ${seg('health.type', h.type, [
+        ['none', 'None', 'No health check|Kennel only notices when the process exits'],
+        ['tcp', 'Port open', 'Port open|Healthy while the port accepts connections. Good for PHP servers.'],
+        ['http', 'HTTP request', 'HTTP request|Healthy while a URL answers below HTTP 500. Catches a hung ComfyUI or llama.cpp.'],
+      ])}
       <div class="grid" style="margin-top:16px" data-health>
         ${input('URL', 'health.url', h.url, { span: true, mono: true, ph: 'http://127.0.0.1:8188/system_stats', show: 'http' })}
         ${input('Port', 'health.port', h.port, { type: 'number', step: 1, ph: c.port ? `${c.port} (service port)` : '', show: 'tcp' })}
@@ -765,6 +792,90 @@ function collectForm(form) {
   if (isNew && !out.id && out.name) out.id = out.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   return out;
 }
+
+// ---- tooltips ------------------------------------------------------------------
+// `data-tip="Title|Body"` or `data-tip="Body"`; `@svc`, `@stack`, `@sentence` resolve live.
+// Icon buttons fall back to their aria-label. Shown after a short delay, on hover or keyboard focus.
+
+const TIP_SEL = '[data-tip], .icon-btn[aria-label]';
+const tipEl = Object.assign(document.createElement('div'), { className: 'tip', role: 'tooltip' });
+document.body.appendChild(tipEl);
+const tip = { target: null, timer: 0, shown: false, x: 0, y: 0 };
+
+function tipContent(el) {
+  const raw = el.dataset.tip;
+  const id = el.dataset.id || el.closest('[data-id]')?.dataset.id;
+  if (raw === '@svc' || raw === '@sentence') {
+    const s = svc(id);
+    if (!s) return null;
+    const body = sentence(s)[0] + (raw === '@svc' && s.cfg.description ? `\n${s.cfg.description}` : '');
+    return raw === '@svc' ? [s.cfg.name, body] : [null, body];
+  }
+  if (raw === '@stack') {
+    const p = S.profiles.find((x) => x.id === el.dataset.pid);
+    if (!p) return null;
+    const lines = p.services.map((sid) => `${UP.includes(svc(sid)?.rt.state) ? '●' : '○'}  ${name(sid)}`);
+    return [p.name, `${p.description ? p.description + '\n' : ''}${lines.join('\n')}`];
+  }
+  if (raw) {
+    const i = raw.indexOf('|');
+    return i < 0 ? [null, raw] : [raw.slice(0, i), raw.slice(i + 1)];
+  }
+  const label = el.getAttribute('aria-label');
+  return label ? [null, label] : null;
+}
+
+function placeTip(el) {
+  const c = tipContent(el);
+  if (!c) return hideTip();
+  tipEl.innerHTML = c[0] ? `<b>${esc(c[0])}</b><span>${esc(c[1])}</span>` : esc(c[1]);
+  const r = el.getBoundingClientRect();
+  const w = tipEl.offsetWidth, h = tipEl.offsetHeight, pad = 8;
+  let left = Math.min(Math.max(pad, r.left + r.width / 2 - w / 2), innerWidth - w - pad);
+  let top = r.bottom + 6;
+  if (top + h > innerHeight - pad) top = r.top - h - 6;
+  tipEl.style.left = `${left}px`;
+  tipEl.style.top = `${Math.max(pad, top)}px`;
+  tipEl.classList.add('on');
+  tip.shown = true;
+}
+
+function hideTip() {
+  clearTimeout(tip.timer);
+  tip.target = null;
+  tip.shown = false;
+  tipEl.classList.remove('on');
+}
+
+function armTip(el) {
+  if (el === tip.target) return;
+  hideTip();
+  if (!el) return;
+  tip.target = el;
+  tip.timer = setTimeout(() => placeTip(el), 450);
+}
+
+// Re-renders replace hovered elements (meters every 3s, stats every 1s); keep the tip attached.
+function refreshTip() {
+  if (!tip.shown) return;
+  if (!tip.target?.isConnected) {
+    const el = document.elementFromPoint(tip.x, tip.y)?.closest(TIP_SEL);
+    if (!el) return hideTip();
+    tip.target = el;
+  }
+  placeTip(tip.target);
+}
+
+document.addEventListener('mousemove', (e) => { tip.x = e.clientX; tip.y = e.clientY; }, { passive: true });
+document.addEventListener('mouseover', (e) => armTip(e.target.closest(TIP_SEL)));
+document.addEventListener('mouseleave', hideTip);
+document.addEventListener('mousedown', hideTip);
+document.addEventListener('wheel', hideTip, { passive: true });
+document.addEventListener('focusin', (e) => {
+  const el = e.target.closest(TIP_SEL);
+  if (el?.matches(':focus-visible')) armTip(el);
+});
+document.addEventListener('focusout', hideTip);
 
 // ---- toasts & dialogs ----------------------------------------------------------
 
@@ -850,6 +961,10 @@ document.addEventListener('click', (e) => {
     if (c === 'stop-all' && confirm('Stop every running service?')) call('stop_all').catch(() => {});
     if (c === 'reveal-config') call('reveal', { what: 'config' }).catch(() => {});
     if (c === 'reveal-logs') call('reveal', { what: 'logs' }).catch(() => {});
+    if (c === 'autostart') {
+      const on = cmd.getAttribute('aria-checked') !== 'true';
+      call('set_autostart', { on }).then(setAutostart).catch(() => {});
+    }
     if (c === 'quit' && confirm('Stop all services and quit Kennel?')) call('quit').catch(() => {});
     return;
   }
@@ -969,6 +1084,7 @@ setInterval(() => {
       el.className = 'st ' + cls;
     } else el.textContent = sentence(s)[0];
   }
+  refreshTip();
 }, 1000);
 
 async function boot() {
@@ -998,4 +1114,10 @@ listen('logs', (batch) => { for (const l of batch) addLine(l); });
 listen('event', onEvent);
 listen('system', renderSys);
 listen('reload', () => { S.dirty = false; boot(); });
+listen('autostart', setAutostart);
 boot();
+invoke('get_autostart').then(setAutostart).catch(() => {});
+
+function setAutostart(on) {
+  $('[data-cmd="autostart"]')?.setAttribute('aria-checked', String(!!on));
+}
