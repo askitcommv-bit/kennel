@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kennel</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2322c55e'/><path d='M8 22V13l8-6 8 6v9h-5v-5h-6v5z' fill='%23061a0e'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M8 22V13l8-6 8 6v9h-5v-5h-6v5z"/></svg>
+      </span>
+      <span id="appName">Kennel</span>
+      <span class="conn" id="conn" title="Connection to supervisor"></span>
+    </div>
+    <div class="profiles" id="profiles"></div>
+    <div class="meters" id="meters"></div>
+    <div class="top-actions">
+      <button class="btn ghost" id="stopAll" title="Stop every service">Stop all</button>
+      <button class="btn ghost danger" id="quit" title="Stop everything and exit the supervisor">Quit</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <button class="svc-row all" data-id="*" id="allRow">
+        <span class="dot"></span>
+        <span class="svc-main"><span class="svc-name">All output</span><span class="svc-meta" id="allMeta"></span></span>
+      </button>
+      <div id="groups"></div>
+      <button class="btn ghost add" id="addSvc">+ Add service</button>
+    </aside>
+
+    <main class="main">
+      <section class="detail-head" id="detailHead"></section>
+      <nav class="tabs" id="tabs">
+        <button data-tab="logs" class="active">Output</button>
+        <button data-tab="events">Watchdog log <span class="badge" id="evBadge"></span></button>
+        <button data-tab="settings" id="settingsTab">Settings</button>
+      </nav>
+
+      <section class="pane" data-pane="logs">
+        <div class="log-tools">
+          <input type="search" id="filter" placeholder="Filter output…" spellcheck="false">
+          <label><input type="checkbox" id="optTime" checked> Time</label>
+          <label><input type="checkbox" id="optWrap"> Wrap</label>
+          <label><input type="checkbox" id="optErr"> Problems only</label>
+          <button class="btn ghost small" id="clearLogs">Clear</button>
+        </div>
+        <div class="log" id="log" tabindex="0"></div>
+        <button class="jump" id="jump" hidden>↓ New output</button>
+      </section>
+
+      <section class="pane" data-pane="events" hidden>
+        <div class="events" id="events"></div>
+      </section>
+
+      <section class="pane" data-pane="settings" hidden>
+        <form class="settings" id="settings" autocomplete="off"></form>
+      </section>
+    </main>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

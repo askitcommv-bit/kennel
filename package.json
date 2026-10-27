@@ -1,0 +1,11 @@
+{
+  "name": "kennel",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local process supervisor with a watchdog and web dashboard for the dev/hosting stack",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js --open"
+  },
+  "engines": { "node": ">=18" }
+}
