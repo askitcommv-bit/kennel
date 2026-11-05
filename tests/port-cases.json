@@ -11,5 +11,7 @@
   ["ssh -v -N -R 8188:127.0.0.1:8188 -R 4269:127.0.0.1:4269 date2night@203.0.113.10", null],
   ["C:\\Windows\\System32\\OpenSSH\\ssh.exe -N -R 8188:127.0.0.1:8188 objify@203.0.113.20", null],
   ["\"C:\\Program Files\\OpenSSH\\ssh.exe\" -N -R 8188:127.0.0.1:8188 host", null],
-  ["sshd-proxy -p 2222", 2222]
+  ["sshd-proxy -p 2222", 2222],
+  ["python -m http.server 8800 --bind 0.0.0.0 --directory docs/demo", 8800],
+  ["python -m http.server --bind 0.0.0.0", null]
 ]

@@ -879,12 +879,13 @@ function healthUrl(cfg) {
 
 function localUrl(port) { return port ? `http://localhost:${port}` : ''; }
 
-/** The port a command listens on: `--port 4269`, `-p 80`, `0.0.0.0:8000`, `:8188`.
+/** The port a command listens on: `--port 4269`, `-p 80`, `0.0.0.0:8000`, `:8188`, `http.server 8800`.
  *  SSH tunnels are skipped: their `-R 8188:…` is a port on the remote host, not a local one. */
 function detectPort(cmd) {
   if (!cmd || /^\s*(?:"(?:[^"]*[\\/])?ssh(?:\.exe)?"|(?:[^\s"]*[\\/])?ssh(?:\.exe)?)(?:\s|$)/i.test(cmd)) return null;
   const m = cmd.match(/(?:--port|-port|-p)[=\s]+(\d{2,5})\b/i)
-    || cmd.match(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\*)?:(\d{2,5})(?=[\s/"']|$)/);
+    || cmd.match(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\*)?:(\d{2,5})(?=[\s/"']|$)/)
+    || cmd.match(/\bhttp\.server\s+(\d{2,5})\b/);
   const n = m ? Number(m[1]) : null;
   return n && n < 65536 ? n : null;
 }

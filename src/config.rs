@@ -161,7 +161,7 @@ impl Default for Health {
     }
 }
 
-/// The port a command listens on: `--port 4269`, `-p 80`, `0.0.0.0:8000`, `:8188`.
+/// The port a command listens on: `--port 4269`, `-p 80`, `0.0.0.0:8000`, `:8188`, `http.server 8800`.
 /// SSH tunnels (`ssh`, `ssh.exe`, by path or quoted) are skipped: their `-R 8188:…` is a port on the remote host.
 /// Same rule as `detectPort` in ui/app.js; both are checked against tests/port-cases.json.
 pub fn detect_port(command: &str) -> Option<u16> {
@@ -171,10 +171,12 @@ pub fn detect_port(command: &str) -> Option<u16> {
     static HOST: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\*)?:(\d{2,5})(?:[\s/"']|$)"#).unwrap()
     });
+    // Python's `http.server [port]` takes the port as a bare argument.
+    static HTTP_SERVER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\bhttp\.server\s+(\d{2,5})\b").unwrap());
     if SSH.is_match(command) {
         return None;
     }
-    let caps = FLAG.captures(command).or_else(|| HOST.captures(command))?;
+    let caps = FLAG.captures(command).or_else(|| HOST.captures(command)).or_else(|| HTTP_SERVER.captures(command))?;
     caps[1].parse::<u16>().ok().filter(|&p| p > 0)
 }
 

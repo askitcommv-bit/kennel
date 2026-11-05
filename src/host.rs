@@ -204,7 +204,9 @@ fn spawn(host: &Shared, key: String, msg: &Value) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(CREATE_NO_WINDOW)
+        // Inherited from whatever launched Kennel (some shells set it); it stops cmd finding an exe in cwd.
+        .env_remove("NoDefaultCurrentDirectoryInExePath");
     if let Some(env) = msg["env"].as_object() {
         cmd.envs(env.iter().map(|(k, v)| (k, v.as_str().unwrap_or_default())));
     }
