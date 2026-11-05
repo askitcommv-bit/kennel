@@ -139,8 +139,6 @@ pub struct Health {
     pub kind: HealthKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
     pub interval_sec: f64,
     pub timeout_ms: f64,
     /// Failures during this window after start don't count.
@@ -154,7 +152,6 @@ impl Default for Health {
         Self {
             kind: HealthKind::None,
             url: None,
-            port: None,
             interval_sec: 10.0,
             timeout_ms: 3000.0,
             startup_grace_sec: 15.0,
@@ -164,7 +161,51 @@ impl Default for Health {
     }
 }
 
+/// The port a command listens on: `--port 4269`, `-p 80`, `0.0.0.0:8000`, `:8188`.
+/// SSH tunnels (`ssh`, `ssh.exe`, by path or quoted) are skipped: their `-R 8188:…` is a port on the remote host.
+/// Same rule as `detectPort` in ui/app.js; both are checked against tests/port-cases.json.
+pub fn detect_port(command: &str) -> Option<u16> {
+    use std::sync::LazyLock;
+    static SSH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)^\s*(?:"(?:[^"]*[\\/])?ssh(?:\.exe)?"|(?:[^\s"]*[\\/])?ssh(?:\.exe)?)(?:\s|$)"#).unwrap());
+    static FLAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:--port|-port|-p)[=\s]+(\d{2,5})\b").unwrap());
+    static HOST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\*)?:(\d{2,5})(?:[\s/"']|$)"#).unwrap()
+    });
+    if SSH.is_match(command) {
+        return None;
+    }
+    let caps = FLAG.captures(command).or_else(|| HOST.captures(command))?;
+    caps[1].parse::<u16>().ok().filter(|&p| p > 0)
+}
+
 impl ServiceCfg {
+    /// The port in the command; the explicit `port` only for commands that don't show one (a .bat).
+    pub fn effective_port(&self) -> Option<u16> {
+        detect_port(&self.command).or(self.port.filter(|&p| p > 0))
+    }
+
+    /// Drops values Kennel works out by itself, so the config stays minimal and can't contradict itself.
+    pub fn normalize(&mut self) {
+        // The command decides; a stored port next to one would only be stale (e.g. 8004 vs :8085).
+        if detect_port(&self.command).is_some() {
+            self.port = None;
+        }
+        if let Some(p) = self.effective_port() {
+            if self.url.as_deref() == Some(format!("http://localhost:{p}").as_str()) {
+                self.url = None;
+            }
+            // A health URL on our own port becomes a path, so a later port change can't strand it.
+            if let Some(u) = self.health.url.as_deref() {
+                for host in [format!("http://127.0.0.1:{p}"), format!("http://localhost:{p}")] {
+                    if let Some(path) = u.strip_prefix(host.as_str()).filter(|r| r.is_empty() || r.starts_with('/')) {
+                        self.health.url = Some(if path.is_empty() { "/".into() } else { path.to_string() });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let id_ok = !self.id.is_empty()
             && self.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -227,4 +268,47 @@ pub fn save(path: &Path, cfg: &Config) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_port;
+
+    #[test]
+    fn normalize_drops_values_kennel_derives() {
+        let mut c: super::ServiceCfg = serde_json::from_value(serde_json::json!({
+            "id": "c", "name": "ComfyUI", "command": "run.bat", "port": 8188, "url": "http://localhost:8188",
+            "health": { "type": "http", "url": "http://127.0.0.1:8188/system_stats" }
+        })).unwrap();
+        c.normalize();
+        assert_eq!(c.port, Some(8188), "port lives in the .bat, so it stays explicit");
+        assert_eq!(c.url, None);
+        assert_eq!(c.health.url.as_deref(), Some("/system_stats"));
+
+        let mut p: super::ServiceCfg = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "PHP", "command": "php -S 0.0.0.0:8085 router.php", "port": 8085,
+            "health": { "type": "http", "url": "http://127.0.0.1:9999/other" }
+        })).unwrap();
+        p.normalize();
+        assert_eq!(p.port, None, "same as the command, so derived");
+        assert_eq!(p.effective_port(), Some(8085));
+        assert_eq!(p.health.url.as_deref(), Some("http://127.0.0.1:9999/other"), "other ports stay as written");
+
+        // A stale port next to a command that names its own (the objify case) is dropped.
+        let mut stale: super::ServiceCfg = serde_json::from_value(serde_json::json!({
+            "id": "o", "name": "PHP - objify", "command": "php -S 0.0.0.0:8085 router.php", "port": 8004
+        })).unwrap();
+        assert_eq!(stale.effective_port(), Some(8085), "the command wins even before tidying");
+        stale.normalize();
+        assert_eq!(stale.port, None);
+    }
+
+    #[test]
+    fn detects_ports_like_the_ui() {
+        // Shared with tests/port-detection.test.js, which checks the UI's copy of this rule.
+        let cases: Vec<(String, Option<u16>)> = serde_json::from_str(include_str!("../tests/port-cases.json")).unwrap();
+        for (cmd, want) in &cases {
+            assert_eq!(detect_port(cmd), *want, "{cmd}");
+        }
+    }
 }

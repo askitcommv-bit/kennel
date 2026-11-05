@@ -23,7 +23,9 @@ const S = {
   events: [],
   unseen: 0,
   configPath: '',
-  view: loadView(),
+  view: { page: 'overview' },   // Kennel always opens on the Overview
+  folded: new Set((() => { try { return JSON.parse(localStorage.getItem('kennel.folded')) || []; } catch { return []; } })()),
+  sort: (() => { try { return JSON.parse(localStorage.getItem('kennel.sort')) || {}; } catch { return {}; } })(),
   logView: null,          // { source: id | '*', el }
   stick: true,
   nodes: new Map(),
@@ -43,8 +45,6 @@ const ICON = {
 
 function pref(k, d) { try { const v = localStorage.getItem('kennel.' + k); return v == null ? d : v === '1'; } catch { return d; } }
 function setPref(k, v) { try { localStorage.setItem('kennel.' + k, v ? '1' : '0'); } catch { /* storage off */ } }
-function loadView() { try { return JSON.parse(localStorage.getItem('kennel.view')) || { page: 'overview' }; } catch { return { page: 'overview' }; } }
-function saveView() { try { localStorage.setItem('kennel.view', JSON.stringify(S.view)); } catch { /* storage off */ } }
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function dur(ms) {
@@ -100,7 +100,7 @@ function aside(s) {
     case 'starting': return ['starting', ''];
     case 'waiting': return ['waiting', ''];
     case 'stopping': return ['stopping', ''];
-    case 'backoff': return [`retry ${dur(rt.nextStartAt - Date.now())}`, 'warn'];
+    case 'backoff': return [rt.nextStartAt - Date.now() > 500 ? `retry ${dur(rt.nextStartAt - Date.now())}` : 'retrying', 'warn'];
     case 'unhealthy': return ['unhealthy', 'warn'];
     case 'failed': return ['failed', 'bad'];
     case 'crashed': return ['crashed', 'bad'];
@@ -117,21 +117,23 @@ function sentence(s) {
   switch (rt.state) {
     case 'running': {
       if (cfg.watchdog.mode === 'loop') return [`Run ${rt.runs + 1} in progress. ${plural(rt.runs, 'run')} completed so far.`, ''];
+      // Loop runs pick up saved changes on their next run by themselves; servers need a restart.
+      if (rt.stale) return ['Still running the previous command or folder. Restart to apply your saved changes.', 'warn'];
       let t = `Running for ${dur(now - rt.startedAt)}`;
       if (h && cfg.health.type !== 'none') t += h.ok ? `, healthy (${h.ms} ms)` : `, but the last health check failed (${h.error})`;
       return [t + '.', h && !h.ok ? 'warn' : ''];
     }
-    case 'idle': return [`Between runs. Next run in ${dur(rt.nextStartAt - now)}; ${plural(rt.runs, 'run')} completed.`, ''];
+    case 'idle': return [`Between runs. Next run in ${until(rt.nextStartAt)}; ${plural(rt.runs, 'run')} completed.`, ''];
     case 'starting': return [`Starting for ${dur(now - rt.startedAt)}. ${rt.note || ''}`, ''];
     case 'waiting': return [`${rt.note || 'Waiting for dependencies'}.`, ''];
     case 'stopping': return [rt.note === 'Restarting' ? 'Restarting…' : 'Stopping…', ''];
-    case 'backoff': return [`Crashed. The watchdog restarts it in ${dur(rt.nextStartAt - now)}.`, 'warn'];
+    case 'backoff': return [`Crashed. The watchdog restarts it in ${until(rt.nextStartAt)}.`, 'warn'];
     case 'unhealthy': return [`${rt.note || 'Health checks are failing'}.`, 'warn'];
     case 'failed': return [`${rt.note} Fix the cause, then reset.`, 'bad'];
     case 'crashed': return [`Exited with code ${rt.lastExit?.code} ${ago(rt.lastExit?.at)}. The watchdog doesn't restart this service.`, 'bad'];
     case 'exited': return [`Finished with code ${rt.lastExit?.code} ${ago(rt.lastExit?.at)}.`, ''];
-    case 'external': return [`Port ${cfg.port} is in use by a process Kennel didn't start, probably an old batch window. Close it, then start the service here.`, ''];
-    default: return [rt.lastExit ? `Stopped ${ago(rt.lastExit.at)}.` : 'Not running.', ''];
+    case 'external': return [`Port ${portOf(cfg)} is in use by a process Kennel didn't start, probably an old batch window. Close it, then start the service here.`, ''];
+    default: return [rt.note ? `Stopped. ${rt.note}.` : rt.lastExit ? `Stopped ${ago(rt.lastExit.at)}.` : 'Not running.', ''];
   }
 }
 
@@ -141,7 +143,7 @@ function watchdogLabel(w) {
 
 function explainWatchdog(w) {
   const giveUp = w.maxRestarts > 0
-    ? `It gives up after <b>${plural(w.maxRestarts, 'crash', 'crashes')}</b> within <b>${dur(w.windowSec * 1000)}</b> and asks you to look.`
+    ? `It gives up after <b>${plural(w.maxRestarts, 'crash', 'crashes')}</b> within <b>${secs(w.windowSec)}</b> and asks you to look.`
     : 'It <b>never gives up</b>, which suits tunnels and anything that must stay up.';
   const backoff = w.backoffMultiplier > 1
     ? `waits <b>${secs(w.restartDelaySec)}</b>, multiplying the wait by ${w.backoffMultiplier} after each crash up to <b>${secs(w.maxDelaySec)}</b>`
@@ -156,13 +158,14 @@ function explainWatchdog(w) {
 
 // ---- sidebar ---------------------------------------------------------------
 
-function groupsInUse() {
+/** Declared groups plus any group a service names; `includeEmpty` also keeps declared groups with no services. */
+function groupsInUse(includeEmpty = false) {
   const list = [...S.groups];
   const known = new Set(list.map((g) => g.id));
   for (const s of S.services.values()) {
     if (!known.has(s.cfg.group)) { list.push({ id: s.cfg.group, name: s.cfg.group || 'Other' }); known.add(s.cfg.group); }
   }
-  return list.filter((g) => [...S.services.values()].some((s) => s.cfg.group === g.id));
+  return includeEmpty ? list : list.filter((g) => [...S.services.values()].some((s) => s.cfg.group === g.id));
 }
 
 function buildSide() {
@@ -177,9 +180,10 @@ function buildSide() {
       <span class="stack-bar"><i></i></span>
     </div>`).join('');
 
-  $('#groups').innerHTML = groupsInUse().map((g) => `
-    <section class="side-section" data-group="${esc(g.id)}">
-      <h3 class="side-h" data-group="${esc(g.id)}" data-tip="${esc(g.name)}|Right-click to rename. Drag services here to move them.">${esc(g.name)}</h3>
+  $('#groups').innerHTML = groupsInUse(true).map((g) => `
+    <section class="side-section" data-group="${esc(g.id)}" data-fold="g:${esc(g.id)}">
+      <h3 class="side-h sub" data-group="${esc(g.id)}" tabindex="0" data-tip="${esc(g.name)}|Click to fold. Right-click to rename, add or delete groups. Drag services here to move them."><span class="side-title">${esc(g.name)}</span><span class="side-count"></span></h3>
+      ${groupIsEmpty(g.id) ? '<div class="group-empty">Empty. Drag a service here.</div>' : ''}
       ${[...S.services.values()].filter((s) => s.cfg.group === g.id).map((s) => `
         <div class="row" data-id="${esc(s.cfg.id)}" role="button" tabindex="0" data-tip="@svc" draggable="true">
           <span class="dot"></span>
@@ -191,7 +195,22 @@ function buildSide() {
           <span class="aside"></span>
         </div>`).join('')}
     </section>`).join('');
+  for (const sec of $$('[data-fold]')) applyFold(sec);
   updateSide();
+}
+
+/** Folded sidebar sections show only their heading, with how many of their services are up. */
+function applyFold(sec) {
+  const folded = S.folded.has(sec.dataset.fold);
+  sec.classList.toggle('folded', folded);
+  sec.querySelector('.side-h').setAttribute('aria-expanded', String(!folded));
+}
+
+function toggleFold(sec) {
+  const k = sec.dataset.fold;
+  if (!S.folded.delete(k)) S.folded.add(k);
+  try { localStorage.setItem('kennel.folded', JSON.stringify([...S.folded])); } catch { /* storage off */ }
+  applyFold(sec);
 }
 
 function updateSide() {
@@ -225,6 +244,14 @@ function updateSide() {
   const list = [...S.services.values()];
   const up = list.filter((s) => UP.includes(s.rt.state)).length;
   $('#navSummary').textContent = `${up}/${list.length}`;
+  // Counts for folded headings: services up per group, stacks fully up.
+  const count = (sec, n, of) => { sec.querySelector(':scope > .side-h .side-count').textContent = of ? `${n}/${of}` : ''; };
+  count($('[data-fold="services"]'), up, list.length);
+  count($('[data-fold="stacks"]'), S.profiles.filter((p) => p.services.every((id) => UP.includes(svc(id)?.rt.state))).length, S.profiles.length);
+  for (const sec of $$('#groups [data-fold]')) {
+    const inGroup = list.filter((s) => s.cfg.group === sec.dataset.group);
+    count(sec, inGroup.filter((s) => UP.includes(s.rt.state)).length, inGroup.length);
+  }
   $$('.nav-item').forEach((b) => b.classList.toggle('sel', b.dataset.page === S.view.page));
   const unseen = $('#navUnseen');
   unseen.hidden = !S.unseen;
@@ -255,7 +282,10 @@ function renderSys(sys) {
 // ---- navigation ------------------------------------------------------------
 
 async function go(page, id, tab) {
-  if (S.dirty && !(await ask({ title: 'Discard unsaved changes?', body: 'Your edits to this service haven’t been saved.', ok: 'Discard', danger: true }))) return;
+  const leaving = S.view.page === 'new'
+    ? { title: 'Discard this new service?', body: 'It hasn’t been created yet. Use Create service (or Ctrl+S) to keep it.', ok: 'Discard', danger: true }
+    : { title: 'Discard unsaved changes?', body: 'Your edits to this service haven’t been saved.', ok: 'Discard', danger: true };
+  if (S.dirty && !(await ask(leaving))) return;
   S.dirty = false;
   const tabs = { service: ['output', 'activity', 'settings'], activity: ['events', 'output'] }[page];
   if (tabs && !tabs.includes(tab)) tab = page === 'service' ? S.lastSvcTab || 'output' : S.lastActTab || 'events';
@@ -263,7 +293,6 @@ async function go(page, id, tab) {
   if (page === 'activity') { S.lastActTab = tab; S.unseen = 0; }
   S.view = { page, id, tab };
   if (page === 'service' && !svc(id)) S.view = { page: 'overview' };
-  saveView();
   renderMain();
   updateSide();
   $('#main').focus({ preventScroll: true });
@@ -319,8 +348,8 @@ function renderOverview() {
     return `<section class="group">
       <h2>${esc(g.name)} <span>${upN}/${items.length}</span></h2>
       <div class="table">
-        <div class="trow thead"><span>Service</span><span>Status</span><span>Uptime</span><span>Restarts</span><span></span></div>
-        ${items.map(overviewRow).join('')}
+        <div class="trow thead">${sortHeader('name', 'Service')}${sortHeader('port', 'Port')}${sortHeader('status', 'Status')}${sortHeader('uptime', 'Uptime')}${sortHeader('restarts', 'Restarts')}<span></span></div>
+        ${sortItems(items).map(overviewRow).join('')}
       </div>
     </section>`;
   }).join('');
@@ -340,6 +369,7 @@ function overviewRow(s) {
   const uptime = rt.pid && rt.startedAt ? `<span data-since="${rt.startedAt}">${dur(Date.now() - rt.startedAt)}</span>` : '–';
   return `<div class="trow" data-open="${esc(cfg.id)}" tabindex="0">
     <span class="svc"><span class="dot" data-s="${rt.state}"></span><span>${esc(cfg.name)}</span></span>
+    ${portCell(cfg)}
     <span class="st ${cls}" data-live="short" data-id="${esc(cfg.id)}" data-tip="@sentence">${esc(text)}</span>
     <span class="muted">${uptime}</span>
     <span class="muted" data-tip="Restarts this session|Watchdog and manual restarts since Kennel opened">${rt.restarts || '–'}</span>
@@ -351,19 +381,60 @@ function overviewRow(s) {
   </div>`;
 }
 
+// ---- overview sorting: click a header for ascending, again for descending, a third time for config order.
+
+const STATUS_RANK = { failed: 0, crashed: 1, unhealthy: 2, backoff: 3, starting: 4, waiting: 5, stopping: 6, running: 7, idle: 8, external: 9, exited: 10, stopped: 11 };
+const SORT_KEYS = {
+  name: (s) => s.cfg.name.toLowerCase(),
+  port: (s) => portOf(s.cfg) ?? 1e9,
+  status: (s) => STATUS_RANK[s.rt.state] ?? 99,
+  uptime: (s) => (s.rt.pid && s.rt.startedAt ? Date.now() - s.rt.startedAt : -1),
+  restarts: (s) => s.rt.restarts || 0,
+};
+
+function sortItems(items) {
+  const { key, dir } = S.sort;
+  const val = SORT_KEYS[key];
+  if (!val) return items;
+  return [...items].sort((a, b) => {
+    const x = val(a), y = val(b);
+    const c = typeof x === 'string' ? x.localeCompare(y) : x - y;
+    return dir === 'desc' ? -c : c;
+  });
+}
+
+function sortHeader(key, label) {
+  const on = S.sort.key === key;
+  const arrow = on ? (S.sort.dir === 'desc' ? '↓' : '↑') : '';
+  return `<button class="th ${on ? 'sorted' : ''}" data-sort="${key}" aria-sort="${on ? (S.sort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}">${label}<span class="arr">${arrow}</span></button>`;
+}
+
+/** Local port the service listens on, or for an SSH tunnel the VPS ports it forwards (-R). */
+function portCell(cfg) {
+  const p = portOf(cfg);
+  if (p) return `<span class="muted" data-tip="Listens on localhost:${p}">${p}</span>`;
+  const remote = [...cfg.command.matchAll(/-R\s+(?:[\w.\-]+:)?(\d+):([\w.\-]+):(\d+)/g)];
+  if (remote.length) {
+    const tip = remote.map((m) => `VPS :${m[1]} → this PC :${m[3]}`).join('\n');
+    return `<span class="muted" data-tip="Forwards to the VPS|${esc(tip)}">VPS ${remote.map((m) => m[1]).join(' ')}</span>`;
+  }
+  return '<span class="muted">–</span>';
+}
+
 function statusShort(s) {
   const { rt, cfg } = s;
   const h = rt.health;
   switch (rt.state) {
     case 'running':
       if (cfg.watchdog.mode === 'loop') return [`Run ${rt.runs + 1}`, ''];
+      if (rt.stale) return ['Restart to apply changes', 'warn'];
       if (h && cfg.health.type !== 'none') return h.ok ? [`Healthy · ${h.ms} ms`, ''] : [`Check failed · ${h.error}`, 'warn'];
-      return [cfg.port ? `Running on :${cfg.port}` : 'Running', ''];
-    case 'idle': return [`Next run in ${dur(rt.nextStartAt - Date.now())}`, ''];
+      return ['Running', ''];
+    case 'idle': return [`Next run in ${until(rt.nextStartAt)}`, ''];
     case 'starting': return ['Starting…', ''];
     case 'waiting': return [rt.note || 'Waiting', ''];
     case 'stopping': return [rt.note === 'Restarting' ? 'Restarting…' : 'Stopping…', ''];
-    case 'backoff': return [`Restarting in ${dur(rt.nextStartAt - Date.now())}`, 'warn'];
+    case 'backoff': return [`Restarting in ${until(rt.nextStartAt)}`, 'warn'];
     case 'unhealthy': return ['Unhealthy', 'warn'];
     case 'failed': return ['Gave up after repeated crashes', 'bad'];
     case 'crashed': return [`Crashed · code ${rt.lastExit?.code}`, 'bad'];
@@ -385,7 +456,7 @@ function renderService() {
       <div class="title-row" id="titleRow"></div>
       <p class="status-line" id="statusLine"></p>
       <div class="stats" id="stats"></div>
-      <div class="cmdline" data-tip="${esc(`Command|${s.cfg.command}${s.cfg.cwd ? `\nRuns in ${s.cfg.cwd}` : ''}`)}">${s.cfg.cwd ? esc(s.cfg.cwd) + '&gt; ' : '&gt; '}${esc(s.cfg.command)}</div>
+      <div class="cmdline" id="cmdline"></div>
     </div>
     <nav class="tabs" role="tablist">
       ${['output', 'activity', 'settings'].map((t) => `<button role="tab" data-tab="${t}" class="${t === tab ? 'sel' : ''}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
@@ -393,12 +464,58 @@ function renderService() {
     <div class="fill-body ${tab === 'output' ? '' : 'scroll'}" id="tabBody"></div>
   </div>`;
   renderTitle();
+  renderCmd();
   renderLive();
   const body = $('#tabBody');
   if (tab === 'output') mountLog(body, s.cfg.id);
   else if (tab === 'activity') renderEventsInto(body, s.cfg.id);
   else renderForm(body, s);
   loadBacklog(s.cfg.id);
+}
+
+/** The "<cwd>> <command>" line and breadcrumb; redrawn whenever the config changes. */
+function renderCmd() {
+  const s = svc(S.view.id);
+  const el = $('#cmdline');
+  if (!s || !el) return;
+  const { cfg } = s;
+  // With unsaved edits, show the draft and say so; otherwise what's saved (and what runs).
+  const form = $('#form');
+  const draft = S.dirty && form && !form.dataset.isNew;
+  const cwd = draft ? form.elements.cwd.value.trim() : cfg.cwd;
+  const command = draft ? form.elements.command.value.trim() : cfg.command;
+  el.classList.toggle('is-draft', !!draft);
+  el.innerHTML = `<span class="txt">${cwd ? esc(cwd) + '&gt; ' : '&gt; '}${esc(command)}</span>`;
+  el.dataset.tip = draft
+    ? 'Unsaved changes|The service keeps running with its saved settings until you save (Ctrl+S).'
+    : `Command|${cfg.command}${cfg.cwd ? `\nRuns in ${cfg.cwd}` : ''}`;
+  const crumb = $('.crumb');
+  if (crumb) crumb.textContent = groupName(cfg.group);
+}
+
+/** Where the Open button goes: the explicit link, else localhost on the service's port. */
+function openUrl(cfg) {
+  return cfg.url || localUrl(portOf(cfg)) || null;
+}
+
+/** Saves straight away (not part of the Settings form), so it works on any tab. */
+async function toggleAutostart(btn) {
+  const s = svc(btn.dataset.autostart);
+  if (!s) return;
+  const on = btn.getAttribute('aria-checked') !== 'true';
+  btn.setAttribute('aria-checked', String(on));
+  try {
+    await invoke('save_service', { cfg: { ...s.cfg, autostart: on }, create: false });
+  } catch (err) {
+    btn.setAttribute('aria-checked', String(!on));
+    toast('Not saved', String(err));
+  }
+}
+
+/** Everything the title row shows; when it changes, the row is redrawn. */
+function titleKey({ rt, cfg }) {
+  const resettable = ['failed', 'crashed', 'external'].includes(rt.state) || rt.recentCrashes > 0;
+  return `${rt.state}|${resettable}|${cfg.name}|${openUrl(cfg)}|${!!rt.stale}|${!!cfg.autostart}`;
 }
 
 function renderTitle() {
@@ -411,15 +528,17 @@ function renderTitle() {
   el.innerHTML = `
     <span class="dot" data-s="${rt.state}"></span>
     <h1>${esc(cfg.name)}</h1>
+    <button class="switch-row autostart" role="switch" aria-checked="${!!cfg.autostart}" data-autostart="${esc(cfg.id)}"
+      data-tip="Auto-start|Start this service whenever Kennel opens, after the services it depends on. Saved right away.">Auto-start</button>
     <div class="actions">
-      ${cfg.url ? `<button class="btn quiet" data-url="${esc(cfg.url)}" data-tip="Open ${esc(cfg.url)} in your browser">${ICON.ext} Open</button>` : ''}
+      ${openUrl(cfg) ? `<button class="btn quiet" data-url="${esc(openUrl(cfg))}" data-tip="Open ${esc(openUrl(cfg))} in your browser">${ICON.ext} Open</button>` : ''}
       ${resettable ? `<button class="btn quiet" data-act="reset" data-id="${esc(cfg.id)}" data-tip="Reset|Clears the crash history so the watchdog starts counting from zero">Reset</button>` : ''}
-      <button class="btn" data-act="restart" data-id="${esc(cfg.id)}" data-tip="Restart|Stops the process tree and starts it again">Restart</button>
+      <button class="btn ${rt.stale && cfg.watchdog.mode !== 'loop' ? 'primary' : ''}" data-act="restart" data-id="${esc(cfg.id)}" data-tip="${rt.stale ? 'Restart|Applies your saved changes' : 'Restart|Stops the process tree and starts it again'}">Restart</button>
       ${active
         ? `<button class="btn" data-act="stop" data-id="${esc(cfg.id)}" data-tip="Stop|Ends the process and everything it started. The watchdog won't bring it back.">Stop</button>`
         : `<button class="btn primary" data-act="start" data-id="${esc(cfg.id)}" data-tip="Start|Starts its dependencies first, then this service">Start</button>`}
     </div>`;
-  el.dataset.key = `${rt.state}|${resettable}`;
+  el.dataset.key = titleKey(s);
 }
 
 function renderLive() {
@@ -449,7 +568,7 @@ function renderLive() {
   let health = ['Health', '<small>Not checked</small>', '', 'Health|No health check configured. Add one in Settings to catch hangs.'];
   if (cfg.health.type !== 'none') {
     const h = rt.health;
-    const what = cfg.health.type === 'http' ? `GET ${cfg.health.url}` : `port ${cfg.health.port || cfg.port}`;
+    const what = cfg.health.type === 'http' ? `GET ${healthUrl(cfg)}` : `port ${portOf(cfg)}`;
     const tip = `Health|Checks ${what} every ${secs(cfg.health.intervalSec)}${h ? `. Last check ${ago(h.at)}.` : '.'}`;
     health = !h ? ['Health', '–', '', tip]
       : h.ok ? ['Health', `Healthy <small>· ${h.ms} ms</small>`, '', tip]
@@ -647,7 +766,9 @@ const DEFAULTS = {
 function renderNew() {
   $('#main').innerHTML = `<div class="page"><div class="page-inner">
     <div class="crumb">Services</div>
-    <h1>New service</h1>
+    <div class="title-row"><h1>New service</h1>
+      <button class="switch-row autostart" role="switch" aria-checked="false" id="newAutostart"
+        data-tip="Auto-start|Start this service whenever Kennel opens">Auto-start</button></div>
     <p class="status-line">Any command that works in a batch file works here, including .bat files and %VARIABLES%.</p>
     <div id="tabBody"></div>
   </div></div>`;
@@ -682,11 +803,11 @@ function renderForm(el, s, isNew = false) {
       <p class="lead">What to run and where.</p>
       <div class="grid">
         ${input('Name', 'name', c.name, { ph: 'ComfyUI' })}
-        <label class="field"><span>Group</span><select name="group">${S.groups.map((g) => `<option value="${esc(g.id)}" ${g.id === c.group ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></label>
+        <label class="field"><span>Group</span><select name="group" data-prev="${esc(c.group)}">${groupsInUse(true).map((g) => `<option value="${esc(g.id)}" ${g.id === c.group ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}<option value="__new__">New group…</option></select></label>
         ${input('Command', 'command', c.command, { span: true, mono: true, ph: 'php -S 0.0.0.0:8000' })}
         ${input('Working directory', 'cwd', c.cwd, { span: true, mono: true, ph: 'Defaults to the Kennel folder' })}
-        ${input('Port', 'port', c.port, { type: 'number', step: 1, hint: 'Checked before starting so it never runs twice' })}
-        ${input('Link', 'url', c.url, { ph: 'http://localhost:8000', hint: 'Shown as an Open button' })}
+        ${input('Port', 'port', detectPort(c.command) ? '' : c.port, { type: 'number', step: 1, hint: ' ' })}
+        ${input('Open button address', 'url', c.url === localUrl(portOf(c)) ? '' : c.url, { hint: 'Leave empty to use localhost on the port' })}
         ${isNew ? input('ID', 'id', c.id, { mono: true, ph: 'comfyui', hint: 'Letters, digits and dashes. Names the log file.' }) : ''}
       </div>
     </section>
@@ -720,8 +841,7 @@ function renderForm(el, s, isNew = false) {
         ['http', 'HTTP request', 'HTTP request|Healthy while a URL answers below HTTP 500. Catches a hung ComfyUI or llama.cpp.'],
       ])}
       <div class="grid" style="margin-top:16px" data-health>
-        ${input('URL', 'health.url', h.url, { span: true, mono: true, ph: 'http://127.0.0.1:8188/system_stats', show: 'http' })}
-        ${input('Port', 'health.port', h.port, { type: 'number', step: 1, ph: c.port ? `${c.port} (service port)` : '', show: 'tcp' })}
+        ${input('URL or path', 'health.url', h.url, { span: true, mono: true, ph: '/health', show: 'http', hint: 'A path like /system_stats is checked on the service’s port and follows it when the port changes' })}
         ${input('Check every', 'health.intervalSec', h.intervalSec, { type: 'number', unit: 's', show: 'tcp http' })}
         ${input('Time out after', 'health.timeoutMs', h.timeoutMs, { type: 'number', step: 1, unit: 'ms', show: 'tcp http' })}
         ${input('Startup grace', 'health.startupGraceSec', h.startupGraceSec, { type: 'number', unit: 's', show: 'tcp http', hint: 'For model loading and similar' })}
@@ -730,32 +850,59 @@ function renderForm(el, s, isNew = false) {
       </div>
     </section>
 
-    <details class="adv">
-      <summary>Advanced <small>Startup order, readiness, autostart</small></summary>
-      <div class="grid">
-        <div class="field span"><span>Start these first and wait until they're up</span>
-          <div class="deps">${others.length ? others.map((o) => `<label class="check"><input type="checkbox" name="dep" value="${esc(o.cfg.id)}" ${(c.dependsOn || []).includes(o.cfg.id) ? 'checked' : ''}> ${esc(o.cfg.name)}</label>`).join('') : '<small>No other services yet.</small>'}</div>
-        </div>
-        ${input('Ready when output matches', 'readyPattern', c.readyPattern, { mono: true, ph: 'remote forward success', hint: 'Regular expression; until then it shows as starting' })}
-        ${input('Wait for dependencies up to', 'watchdog.depsTimeoutSec', w.depsTimeoutSec, { type: 'number', unit: 's' })}
-        ${input('Counts as stable after', 'watchdog.stableAfterSec', w.stableAfterSec, { type: 'number', unit: 's', hint: 'Resets the retry wait' })}
-        <label class="check span"><input type="checkbox" name="autostart" ${c.autostart ? 'checked' : ''}> Start automatically when Kennel opens</label>
-      </div>
-    </details>
+    <section class="fsec">
+      <h3>Depends on</h3>
+      <p class="lead">These start first, and this service waits until they're up.</p>
+      <div class="deps">${others.length ? others.map((o) => `<label class="check"><input type="checkbox" name="dep" value="${esc(o.cfg.id)}" ${(c.dependsOn || []).includes(o.cfg.id) ? 'checked' : ''}> ${esc(o.cfg.name)}</label>`).join('') : '<small>No other services yet.</small>'}</div>
+    </section>
 
     <div class="savebar" id="savebar" ${isNew ? '' : 'hidden'}>
-      <span class="msg" id="saveMsg">${isNew ? 'Not saved yet.' : 'Unsaved changes.'}</span>
+      <span class="msg" id="saveMsg">${isNew ? 'Not saved yet.' : 'Unsaved changes. The service keeps its saved settings until you save.'}</span>
       ${isNew ? '' : '<button type="button" class="btn quiet" id="discard">Discard</button>'}
       <button type="submit" class="btn primary">${isNew ? 'Create service' : 'Save changes'}</button>
     </div>
-    ${isNew ? '' : `<div class="danger-zone"><span>Saved to ${esc(S.configPath || 'services.json')}</span><span class="spacer" style="flex:1"></span><button type="button" class="btn quiet danger" id="delete">Delete service</button></div>`}
+    ${isNew ? '' : '<div class="danger-zone"><button type="button" class="btn quiet danger" id="delete">Remove service</button></div>'}
   </form>`;
   const form = $('#form', el);
   form.dataset.isNew = isNew ? '1' : '';
   syncForm(form);
 }
 
+/** A service's port: the one in its command, else the explicit one (same rule as effective_port in Rust). */
+function portOf(cfg) { return detectPort(cfg.command) || cfg.port; }
+
+/** Same rule as health.rs: a bare path is checked on the service's own port. */
+function healthUrl(cfg) {
+  const u = cfg.health.url || '';
+  return u.startsWith('/') ? `http://127.0.0.1:${portOf(cfg) ?? '?'}${u}` : u;
+}
+
+function localUrl(port) { return port ? `http://localhost:${port}` : ''; }
+
+/** The port a command listens on: `--port 4269`, `-p 80`, `0.0.0.0:8000`, `:8188`.
+ *  SSH tunnels are skipped: their `-R 8188:…` is a port on the remote host, not a local one. */
+function detectPort(cmd) {
+  if (!cmd || /^\s*(?:"(?:[^"]*[\\/])?ssh(?:\.exe)?"|(?:[^\s"]*[\\/])?ssh(?:\.exe)?)(?:\s|$)/i.test(cmd)) return null;
+  const m = cmd.match(/(?:--port|-port|-p)[=\s]+(\d{2,5})\b/i)
+    || cmd.match(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\*)?:(\d{2,5})(?=[\s/"']|$)/);
+  const n = m ? Number(m[1]) : null;
+  return n && n < 65536 ? n : null;
+}
+
 function syncForm(form) {
+  // Empty fields mean "automatic": their grey text shows the value actually used, live.
+  const detected = detectPort(form.elements.command.value);
+  // A port in the command is the port; the field is only for commands that hide it (a .bat).
+  const portField = form.elements.port;
+  portField.disabled = !!detected;
+  if (detected) portField.value = '';
+  portField.placeholder = detected ? `${detected} (from the command)` : 'e.g. 4269';
+  portField.closest('.field').querySelector('small').textContent = detected
+    ? 'Comes from the command. Edit the command to change it.'
+    : 'The command doesn’t show a port; enter the one it listens on.';
+  const port = detected || portField.value;
+  const urlField = form.elements.url;
+  if (urlField) urlField.placeholder = localUrl(port) || 'http://localhost:…';
   const mode = form.querySelector('[name="watchdog.mode"]:checked')?.value;
   const ht = form.querySelector('[name="health.type"]:checked')?.value;
   for (const el of form.querySelectorAll('[data-show]')) {
@@ -788,14 +935,15 @@ function collectForm(form) {
   const strip = (o) => { for (const k of Object.keys(o)) if (o[k] == null) delete o[k]; };
   strip(out); strip(out.watchdog); strip(out.health);
   if (!isNew) out.id = S.view.id;
-  if (isNew && !out.id && out.name) out.id = out.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (isNew && !out.id && out.name) out.id = uniqueId(out.name);
+  if (isNew) out.autostart = $('#newAutostart')?.getAttribute('aria-checked') === 'true';
   return out;
 }
 
 // ---- dialog ----------------------------------------------------------------------
 // ask({ title, body, ok, danger, input, validate }) → true | entered text | null (cancelled)
 
-function ask({ title, body = '', ok = 'OK', danger = false, input = null, validate = null }) {
+function ask({ title, body = '', ok = 'OK', danger = false, input = null, validate = null, html = '', collect = null }) {
   return new Promise((resolve) => {
     hideTip();
     closeCtx();
@@ -805,7 +953,9 @@ function ask({ title, body = '', ok = 'OK', danger = false, input = null, valida
     wrap.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
       <h2 id="dlgTitle">${esc(title)}</h2>
       ${body ? `<p>${body}</p>` : ''}
-      ${input ? `<label class="field"><span>${esc(input.label || '')}</span><input id="dlgInput" value="${esc(input.value || '')}" spellcheck="false"></label><div class="err" id="dlgErr" hidden></div>` : ''}
+      ${input ? `<label class="field"><span>${esc(input.label || '')}</span><input id="dlgInput" value="${esc(input.value || '')}" spellcheck="false"></label>` : ''}
+      ${html}
+      <div class="err" id="dlgErr" hidden></div>
       <div class="row-btns">
         <button class="btn quiet" data-dlg="cancel">Cancel</button>
         <button class="btn primary ${danger ? 'danger' : ''}" data-dlg="ok">${esc(ok)}</button>
@@ -819,11 +969,13 @@ function ask({ title, body = '', ok = 'OK', danger = false, input = null, valida
       prevFocus?.focus?.({ preventScroll: true });
       resolve(v);
     };
+    const fail = (msg) => { const e = $('#dlgErr', wrap); e.textContent = msg; e.hidden = false; };
     const submit = () => {
+      if (collect) { const v = collect(wrap); return v && v.error ? fail(v.error) : done(v); }
       if (!field) return done(true);
       const v = field.value.trim();
       const err = validate ? validate(v) : (v ? null : 'This can’t be empty');
-      if (err) { const e = $('#dlgErr', wrap); e.textContent = err; e.hidden = false; field.focus(); return; }
+      if (err) { fail(err); field.focus(); return; }
       done(v);
     };
     const onKey = (e) => {
@@ -845,7 +997,8 @@ function ask({ title, body = '', ok = 'OK', danger = false, input = null, valida
       e.stopPropagation();
       if (b.dataset.dlg === 'ok') submit(); else done(null);
     });
-    if (field) { field.focus(); field.select(); } else $('[data-dlg="ok"]', wrap).focus();
+    const first = field || $('.dialog input', wrap);
+    if (first) { first.focus(); first.select?.(); } else $('[data-dlg="ok"]', wrap).focus();
   });
 }
 
@@ -925,6 +1078,70 @@ async function moveService(id, group) {
   if (yes) call('move_service', { id, group }).catch(() => {});
 }
 
+function groupIsEmpty(id) { return ![...S.services.values()].some((s) => s.cfg.group === id); }
+
+async function newGroup() {
+  const name = await ask({
+    title: 'New group',
+    body: 'It appears in the sidebar; drag services into it.',
+    input: { label: 'Group name', value: '' },
+    ok: 'Create',
+    validate: (v) => (!v ? 'A group needs a name' : S.groups.some((g) => g.name.toLowerCase() === v.toLowerCase()) ? 'Another group already has that name' : null),
+  });
+  return name ? call('create_group', { name }).catch(() => null) : null;
+}
+
+async function deleteGroup(id) {
+  const yes = await ask({ title: `Delete ${groupName(id)}?`, body: 'The group is empty, so nothing else changes.', ok: 'Delete', danger: true });
+  if (yes) call('delete_group', { id }).catch(() => {});
+}
+
+function stackMenu(pid, x, y) {
+  const p = S.profiles.find((x) => x.id === pid);
+  if (!p) return;
+  openCtx(x, y, [
+    { header: p.name },
+    { label: 'Start stack', run: () => call('profile_action', { id: pid, action: 'start' }).catch(() => {}) },
+    { label: 'Stop stack', run: () => call('profile_action', { id: pid, action: 'stop' }).catch(() => {}) },
+    'sep',
+    { label: 'Edit stack…', run: () => editStack(p) },
+    { label: 'New stack…', run: () => editStack(null) },
+    { label: 'Delete stack…', run: () => deleteStack(p) },
+  ]);
+}
+
+/** Create (p = null) or edit a stack: a name, an optional description and which services it starts. */
+async function editStack(p) {
+  const chosen = new Set(p?.services || []);
+  const groups = groupsInUse().map((g) => {
+    const items = [...S.services.values()].filter((s) => s.cfg.group === g.id);
+    return `<div class="pick-group"><div class="pick-h">${esc(g.name)}</div>${items.map((s) =>
+      `<label class="check"><input type="checkbox" name="svc" value="${esc(s.cfg.id)}" ${chosen.has(s.cfg.id) ? 'checked' : ''}> ${esc(s.cfg.name)}</label>`).join('')}</div>`;
+  }).join('');
+  const result = await ask({
+    title: p ? `Edit ${p.name}` : 'New stack',
+    body: 'A stack starts several services with one click. Each service still waits for the services it depends on.',
+    html: `<label class="field"><span>Name</span><input name="stackName" value="${esc(p?.name || '')}" spellcheck="false"></label>
+      <label class="field"><span>Description <small>(optional)</small></span><input name="stackDesc" value="${esc(p?.description || '')}" spellcheck="false"></label>
+      <div class="field"><span>Services</span><div class="pick">${groups}</div></div>`,
+    ok: p ? 'Save' : 'Create',
+    collect: (wrap) => {
+      const name = $('[name="stackName"]', wrap).value.trim();
+      const services = $$('[name="svc"]:checked', wrap).map((c) => c.value);
+      if (!name) return { error: 'A stack needs a name' };
+      if (S.profiles.some((o) => o.id !== p?.id && o.name.toLowerCase() === name.toLowerCase())) return { error: 'Another stack already has that name' };
+      if (!services.length) return { error: 'Pick at least one service' };
+      return { id: p?.id || '', name, description: $('[name="stackDesc"]', wrap).value.trim() || null, services };
+    },
+  });
+  if (result) call('save_profile', { profile: result }).catch(() => {});
+}
+
+async function deleteStack(p) {
+  const yes = await ask({ title: `Delete ${p.name}?`, body: 'Only the stack is deleted. Its services stay, and running ones keep running.', ok: 'Delete', danger: true });
+  if (yes) call('delete_profile', { id: p.id }).catch(() => {});
+}
+
 function serviceMenu(id, x, y) {
   const s = svc(id);
   if (!s) return;
@@ -954,8 +1171,8 @@ async function duplicateService(id) {
   const taken = (v) => [...S.services.values()].some((o) => o.cfg.name.toLowerCase() === v.toLowerCase());
   let suggestion = `${s.cfg.name} copy`;
   for (let i = 2; taken(suggestion); i++) suggestion = `${s.cfg.name} copy ${i}`;
-  const portNote = s.cfg.port
-    ? ` It uses port ${s.cfg.port} like the original, so change that in Settings before running both.`
+  const portNote = portOf(s.cfg)
+    ? ` It uses port ${portOf(s.cfg)} like the original, so change that in Settings before running both.`
     : '';
   const newName = await ask({
     title: `Duplicate ${s.cfg.name}`,
@@ -1007,9 +1224,21 @@ document.addEventListener('contextmenu', (e) => {
     openCtx(e.clientX, e.clientY, [
       { header: groupName(head.dataset.group) },
       { label: 'Rename group…', run: () => renameGroup(head.dataset.group) },
+      { label: 'New group…', run: newGroup },
+      'sep',
+      groupIsEmpty(head.dataset.group)
+        ? { label: 'Delete group', run: () => deleteGroup(head.dataset.group) }
+        : { label: 'Delete group', hint: 'move its services first', disabled: true },
     ]);
     return;
   }
+  if (e.target.closest('[data-stacks-head]')) { openCtx(e.clientX, e.clientY, [{ label: 'New stack…', run: () => editStack(null) }]); return; }
+  if (e.target.closest('[data-services-head]')) {
+    openCtx(e.clientX, e.clientY, [{ label: 'New service…', run: () => go('new') }, { label: 'New group…', run: newGroup }]);
+    return;
+  }
+  const stackRow = e.target.closest('#stacks .row[data-pid]');
+  if (stackRow) { stackMenu(stackRow.dataset.pid, e.clientX, e.clientY); return; }
   const row = e.target.closest('#groups .row[data-id], .trow[data-open]');
   if (row) serviceMenu(row.dataset.id || row.dataset.open, e.clientX, e.clientY);
 });
@@ -1165,6 +1394,23 @@ document.addEventListener('click', (e) => {
     call('profile_action', { id: pact.closest('[data-pid]').dataset.pid, action: pact.dataset.pact }).catch(() => {});
     return;
   }
+  const auto = t.closest('[data-autostart]');
+  if (auto) { toggleAutostart(auto); return; }
+  const sortBtn = t.closest('[data-sort]');
+  if (sortBtn) {
+    const key = sortBtn.dataset.sort;
+    const { key: cur, dir } = S.sort;
+    S.sort = cur !== key ? { key, dir: 'asc' } : dir === 'asc' ? { key, dir: 'desc' } : {};
+    try { localStorage.setItem('kennel.sort', JSON.stringify(S.sort)); } catch { /* storage off */ }
+    renderOverview();
+    return;
+  }
+  const newAuto = t.closest('#newAutostart');
+  if (newAuto) {
+    newAuto.setAttribute('aria-checked', String(newAuto.getAttribute('aria-checked') !== 'true'));
+    if ($('#form')) markDirty($('#form'));
+    return;
+  }
   const url = t.closest('[data-url]');
   if (url) { call('open_url', { url: url.dataset.url }).catch(() => {}); return; }
   const open = t.closest('[data-open]');
@@ -1203,6 +1449,9 @@ document.addEventListener('click', (e) => {
   }
   if (t.closest('#jump')) { S.stick = true; $('#jump').hidden = true; scrollSoon(); return; }
   if (t.closest('#addSvc')) { go('new'); return; }
+  if (t.closest('#newStack')) { editStack(null); return; }
+  const foldHead = t.closest('[data-fold] > .side-h');
+  if (foldHead) { toggleFold(foldHead.parentElement); return; }
   if (t.closest('#menuBtn')) {
     menu.hidden = !menu.hidden;
     $('#menuBtn').setAttribute('aria-expanded', String(!menu.hidden));
@@ -1216,32 +1465,19 @@ document.addEventListener('click', (e) => {
       ask({ title: 'Stop all services?', body: 'Every service Kennel is running will be stopped. The watchdog won’t restart them.', ok: 'Stop all', danger: true })
         .then((yes) => yes && call('stop_all').catch(() => {}));
     }
-    if (c === 'reveal-config') call('reveal', { what: 'config' }).catch(() => {});
-    if (c === 'reveal-logs') call('reveal', { what: 'logs' }).catch(() => {});
-    if (c === 'autostart') {
-      const on = cmd.getAttribute('aria-checked') !== 'true';
-      call('set_autostart', { on }).then(setAutostart).catch(() => {});
-    }
-    if (c === 'notify') {
-      const on = cmd.getAttribute('aria-checked') !== 'true';
-      call('set_notify', { on }).then((v) => cmd.setAttribute('aria-checked', String(!!v))).catch(() => {});
-    }
+    if (c === 'settings') openSettings();
     if (c === 'quit') {
-      ask({ title: 'Quit Kennel?', body: 'All services are stopped first. To keep them running, close the window instead; Kennel stays in the tray.', ok: 'Quit', danger: true })
+      ask({ title: 'Quit Kennel?', body: 'Your services keep running in the background, but nothing restarts them after a crash until you open Kennel again. To stop them as well, use Stop all services first.', ok: 'Quit' })
         .then((yes) => yes && call('quit').catch(() => {}));
     }
     return;
   }
   if (t.id === 'discard') { S.dirty = false; renderService(); return; }
-  if (t.id === 'delete') {
-    const id = S.view.id;
-    ask({ title: `Delete ${name(id)}?`, body: 'It will be stopped and removed from the config. Its log file stays on disk.', ok: 'Delete', danger: true })
-      .then((yes) => yes && call('delete_service', { id }).then(() => { S.dirty = false; go('overview'); }).catch(() => {}));
-  }
+  if (t.id === 'delete') removeService(S.view.id);
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && e.target.matches('.row[data-id], .trow[data-open]')) e.target.click();
+  if (e.key === 'Enter' && e.target.matches('.row[data-id], .trow[data-open], [data-fold] > .side-h')) e.target.click();
   if (e.key === '/' && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) && $('#filter')) {
     e.preventDefault();
     $('#filter').focus();
@@ -1259,18 +1495,46 @@ document.addEventListener('input', (e) => {
   const form = e.target.closest('#form');
   if (form) {
     syncForm(form);
-    if (!form.dataset.isNew) { S.dirty = true; $('#savebar').hidden = false; }
+    markDirty(form);
   }
 });
-document.addEventListener('change', (e) => {
+document.addEventListener('change', async (e) => {
+  // "New group…" in the Group dropdown: create it, then pick it; cancelling restores the old choice.
+  if (e.target.matches('#form select[name="group"]')) {
+    const sel = e.target;
+    if (sel.value === '__new__') {
+      sel.value = sel.dataset.prev;
+      const g = await newGroup();
+      if (!g) return;
+      sel.querySelector('option[value="__new__"]').before(new Option(g.name, g.id));
+      sel.value = g.id;
+    }
+    sel.dataset.prev = sel.value;
+  }
   const form = e.target.closest('#form');
   if (form) {
     syncForm(form);
-    if (!form.dataset.isNew) { S.dirty = true; $('#savebar').hidden = false; }
+    markDirty(form);
+  }
+});
+
+function markDirty(form) {
+  S.dirty = true;
+  if (form.dataset.isNew) return; // its bar with "Create service" is always visible
+  $('#savebar').hidden = false;
+  renderCmd();
+}
+
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    const form = $('#form');
+    if (form && (S.dirty || form.dataset.isNew)) form.requestSubmit();
   }
 });
 document.addEventListener('submit', async (e) => {
-  if (e.target.id !== 'form') return;
+  // Not e.target.id: the new-service form has a field named "id", which hides the form's own id property.
+  if (!e.target.matches('#form')) return;
   e.preventDefault();
   const form = e.target;
   const isNew = !!form.dataset.isNew;
@@ -1284,11 +1548,24 @@ document.addEventListener('submit', async (e) => {
       buildSide();
       go('service', cfg.id, 'output');
     } else {
+      // Reflect the save immediately; the backend's snapshot confirms it a moment later.
+      const s = svc(S.view.id);
+      if (s) {
+        // The backend's snapshot may now look unchanged, so redraw what depends on name/group here.
+        const moved = s.cfg.group !== cfg.group || s.cfg.name !== cfg.name;
+        s.cfg = cfg;
+        if (moved) { buildSide(); renderCmd(); }
+      }
       $('#savebar').hidden = true;
+      msg.textContent = 'Unsaved changes.';
+      msg.classList.remove('err');
+      renderTitle();
+      renderCmd();
     }
   } catch (err) {
     msg.textContent = String(err);
     msg.classList.add('err');
+    toast('Not saved', String(err));
   }
 });
 
@@ -1314,14 +1591,14 @@ function onService(snap) {
   S.services.set(id, snap);
   if (!prev || prev.cfg.name !== snap.cfg.name || prev.cfg.group !== snap.cfg.group) buildSide();
   else updateSide();
-  if (!prev || prev.rt.state !== snap.rt.state || prev.cfg.group !== snap.cfg.group) refreshOverviewSoon();
-  if (prev && prev.cfg.group !== snap.cfg.group && S.view.page === 'service' && S.view.id === id) {
-    const crumb = $('.crumb');
-    if (crumb) crumb.textContent = groupName(snap.cfg.group);
-  }
+  const cfgChanged = !prev || JSON.stringify(prev.cfg) !== JSON.stringify(snap.cfg);
+  if (!prev || prev.rt.state !== snap.rt.state || cfgChanged) refreshOverviewSoon();
   if (S.view.page === 'service' && S.view.id === id) {
-    const key = `${snap.rt.state}|${['failed', 'crashed', 'external'].includes(snap.rt.state) || snap.rt.recentCrashes > 0}`;
-    if ($('#titleRow')?.dataset.key !== key) renderTitle();
+    // The title row is keyed on state and config, so a saved rename/URL change shows immediately.
+    if ($('#titleRow')?.dataset.key !== titleKey(snap)) renderTitle();
+    if (cfgChanged) renderCmd();
+    const groupSelect = $('#form select[name="group"]');
+    if (groupSelect && prev && prev.cfg.group !== snap.cfg.group) groupSelect.value = snap.cfg.group;
     renderLive();
   }
 }
@@ -1381,7 +1658,25 @@ listen('logs', (batch) => { for (const l of batch) addLine(l); });
 listen('event', onEvent);
 listen('system', renderSys);
 listen('reload', () => { S.dirty = false; boot(); });
+// services.json was edited outside Kennel: take the new list, but leave a form being edited alone.
+listen('config', async () => {
+  const ov = await invoke('overview');
+  document.title = ov.appName;
+  $('#appName').textContent = ov.appName;
+  S.groups = ov.groups;
+  S.profiles = ov.profiles;
+  S.services = new Map(ov.services.map((s) => [s.cfg.id, s]));
+  buildSide();
+  const gone = S.view.page === 'service' && !svc(S.view.id);
+  if (gone) S.view = { page: 'overview' };
+  if (gone || !S.dirty) renderMain();
+});
 listen('autostart', setAutostart);
+listen('profiles', (profiles) => {
+  S.profiles = profiles;
+  buildSide();
+  if (S.view.page === 'overview') renderOverview();
+});
 listen('groups', (groups) => {
   S.groups = groups;
   buildSide();
@@ -1389,9 +1684,64 @@ listen('groups', (groups) => {
   else if (S.view.page === 'service') { const c = $('.crumb'); if (c) c.textContent = groupName(svc(S.view.id)?.cfg.group); }
 });
 boot();
-invoke('get_autostart').then(setAutostart).catch(() => {});
-invoke('get_notify').then((on) => $('[data-cmd="notify"]')?.setAttribute('aria-checked', String(!!on))).catch(() => {});
 
+// Keeps the Settings dialog in step when "Start with Windows" is toggled from the tray.
 function setAutostart(on) {
-  $('[data-cmd="autostart"]')?.setAttribute('aria-checked', String(!!on));
+  $('[data-set="winstart"]')?.setAttribute('aria-checked', String(!!on));
+}
+
+// ---- general settings ------------------------------------------------------------
+// App-wide switches and where Kennel keeps its files. Per-service settings live on each service.
+
+function switchRow(key, on, label, desc = '') {
+  return `<button class="switch-row" role="switch" aria-checked="${!!on}" data-set="${esc(key)}">
+    <span><b>${esc(label)}</b>${desc ? `<small>${esc(desc)}</small>` : ''}</span></button>`;
+}
+
+async function openSettings() {
+  closeCtx();
+  hideTip();
+  if ($('.settings-dlg')) return;
+  const [winStart, notify] = await Promise.all([
+    invoke('get_autostart').catch(() => false),
+    invoke('get_notify').catch(() => true),
+  ]);
+  const prevFocus = document.activeElement;
+  const wrap = document.createElement('div');
+  wrap.className = 'backdrop';
+  wrap.innerHTML = `<div class="dialog settings-dlg" role="dialog" aria-modal="true" aria-labelledby="setTitle">
+    <h2 id="setTitle">Settings</h2>
+    <section class="set-sec">
+      <h3>Kennel</h3>
+      ${switchRow('winstart', winStart, 'Start with Windows', 'Opens quietly in the tray when you sign in.')}
+      ${switchRow('notify', notify, 'Crash notifications', 'A Windows notification when a service crashes or hangs, saying what Kennel does about it.')}
+    </section>
+    <section class="set-sec">
+      <h3>Files</h3>
+      <div class="set-file"><span><b>Config</b><code>${esc(S.configPath)}</code></span><button class="btn" data-set="reveal-config">Open folder</button></div>
+      <div class="set-file"><span><b>Logs</b><small>One file per service, rotated at 5 MB.</small></span><button class="btn" data-set="reveal-logs">Open folder</button></div>
+    </section>
+    <div class="row-btns"><button class="btn primary" data-set="close">Done</button></div>
+  </div>`;
+  document.body.appendChild(wrap);
+  const close = () => {
+    wrap.remove();
+    document.removeEventListener('keydown', onKey, true);
+    prevFocus?.focus?.({ preventScroll: true });
+  };
+  const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+  document.addEventListener('keydown', onKey, true);
+  wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) close(); });
+  wrap.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-set]');
+    if (!b) return;
+    e.stopPropagation();
+    const key = b.dataset.set;
+    const on = b.getAttribute('aria-checked') !== 'true';
+    if (key === 'close') return close();
+    if (key === 'reveal-config' || key === 'reveal-logs') return call('reveal', { what: key.slice(7) }).catch(() => {});
+    if (key === 'winstart') return call('set_autostart', { on }).then(setAutostart).catch(() => {});
+    if (key === 'notify') return call('set_notify', { on }).then((v) => b.setAttribute('aria-checked', String(!!v))).catch(() => {});
+  });
+  $('[data-set]', wrap).focus();
 }

@@ -3,7 +3,10 @@
 mod config;
 mod demo;
 mod health;
+#[cfg_attr(not(test), allow(dead_code))]
+mod host;
 mod job;
+mod runner;
 mod supervisor;
 mod system;
 
@@ -24,6 +27,8 @@ use tauri_plugin_notification::NotificationExt;
 const HIDDEN_ARG: &str = "--hidden";
 use tokio::sync::mpsc;
 
+pub use host::runner_file as host_file;
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -40,6 +45,22 @@ type Sup<'a> = State<'a, Arc<Supervisor>>;
 struct Stats(Mutex<SystemStats>);
 struct Home(std::path::PathBuf);
 struct AutostartItem(CheckMenuItem<Wry>);
+struct StacksMenu(Submenu<Wry>);
+
+/// Rebuilds the tray's "Start stack" submenu after stacks are added, renamed or removed.
+fn refresh_stacks_menu(app: &AppHandle) {
+    let Some(menu) = app.try_state::<StacksMenu>() else { return };
+    if let Ok(items) = menu.0.items() {
+        for item in items {
+            let _ = menu.0.remove(&item);
+        }
+    }
+    for p in app.state::<Arc<Supervisor>>().profiles() {
+        if let Ok(item) = MenuItem::with_id(app, format!("profile:{}", p.id), &p.name, true, None::<&str>) {
+            let _ = menu.0.append(&item);
+        }
+    }
+}
 
 /// Adds or removes Kennel's entry under HKCU\...\Run and keeps the tray and UI in sync.
 fn apply_autostart(app: &AppHandle, on: bool) -> Result<bool, String> {
@@ -154,6 +175,36 @@ fn rename_group(app: AppHandle, sup: Sup, id: String, name: String) -> Result<()
 }
 
 #[tauri::command]
+fn create_group(app: AppHandle, sup: Sup, name: String) -> Result<config::Group, String> {
+    let group = sup.create_group(&name)?;
+    let _ = app.emit("groups", sup.groups());
+    Ok(group)
+}
+
+#[tauri::command]
+fn delete_group(app: AppHandle, sup: Sup, id: String) -> Result<(), String> {
+    sup.delete_group(&id)?;
+    let _ = app.emit("groups", sup.groups());
+    Ok(())
+}
+
+#[tauri::command]
+fn save_profile(app: AppHandle, sup: Sup, profile: config::Profile) -> Result<(), String> {
+    sup.save_profile(profile)?;
+    let _ = app.emit("profiles", sup.profiles());
+    refresh_stacks_menu(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_profile(app: AppHandle, sup: Sup, id: String) -> Result<(), String> {
+    sup.delete_profile(&id)?;
+    let _ = app.emit("profiles", sup.profiles());
+    refresh_stacks_menu(&app);
+    Ok(())
+}
+
+#[tauri::command]
 fn move_service(sup: Sup, id: String, group: String) -> Result<(), String> {
     sup.move_service(&id, &group)
 }
@@ -180,8 +231,8 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn quit(app: AppHandle, sup: Sup<'_>) -> Result<(), String> {
-    sup.stop_all().await;
+fn quit(app: AppHandle) -> Result<(), String> {
+    // The runner keeps the services going; reopening Kennel picks them up again.
     app.exit(0);
     Ok(())
 }
@@ -224,6 +275,10 @@ async fn forward(app: AppHandle, sup: Arc<Supervisor>, mut rx: mpsc::UnboundedRe
                 Some(UiEvent::Event(e)) => {
                     let _ = app.emit("event", e);
                 }
+                Some(UiEvent::Reloaded) => {
+                    let _ = app.emit("config", ());
+                    refresh_stacks_menu(&app);
+                }
                 Some(UiEvent::Alert(a)) => {
                     if sup.notify_crashes() {
                         let _ = app.notification().builder().title(&a.title).body(&a.body).show();
@@ -256,6 +311,7 @@ fn build_tray(app: &tauri::App, sup: &Arc<Supervisor>) -> tauri::Result<()> {
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &sep, &stacks, &stop, &sep2, &autostart, &quit])?;
     app.manage(AutostartItem(autostart));
+    app.manage(StacksMenu(stacks));
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("window icon"))
@@ -277,13 +333,7 @@ fn build_tray(app: &tauri::App, sup: &Arc<Supervisor>) -> tauri::Result<()> {
                         let _ = app.notification().builder().title("Start with Windows").body(&e).show();
                     }
                 }
-                "quit" => {
-                    let app = app.clone();
-                    spawn(async move {
-                        sup.stop_all().await;
-                        app.exit(0);
-                    });
-                }
+                "quit" => app.exit(0),
                 other => {
                     if let Some(pid) = other.strip_prefix("profile:") {
                         sup.start_profile(pid);
@@ -373,6 +423,10 @@ fn main() {
             get_autostart,
             set_autostart,
             rename_group,
+            create_group,
+            delete_group,
+            save_profile,
+            delete_profile,
             move_service,
             get_notify,
             set_notify,

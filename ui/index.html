@@ -13,18 +13,12 @@
         <span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M8 23v-9.5l8-6 8 6V23h-5v-5h-6v5z"/></svg></span>
         <span class="brand-name" id="appName">Kennel</span>
         <div class="menu-wrap">
-          <button class="icon-btn" id="menuBtn" aria-label="More" aria-haspopup="menu" aria-expanded="false">
+          <button class="icon-btn" id="menuBtn" aria-label="More" data-tip="More actions" aria-haspopup="menu" aria-expanded="false">
             <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
           </button>
           <div class="menu" id="menu" role="menu" hidden>
+            <button role="menuitem" data-cmd="settings">Settings…</button>
             <button role="menuitem" data-cmd="stop-all">Stop all services</button>
-            <button role="menuitem" data-cmd="reveal-config">Open config folder</button>
-            <button role="menuitem" data-cmd="reveal-logs">Open logs folder</button>
-            <hr>
-            <button role="menuitemcheckbox" data-cmd="autostart" aria-checked="false" class="checkable">Start with Windows</button>
-            <p class="menu-note">Opens quietly in the tray. Closing the window also keeps Kennel in the tray.</p>
-            <button role="menuitemcheckbox" data-cmd="notify" aria-checked="true" class="checkable">Crash notifications</button>
-            <p class="menu-note">A Windows notification when a service crashes or hangs, saying what Kennel is doing about it.</p>
             <hr>
             <button role="menuitem" data-cmd="quit">Quit Kennel</button>
           </div>
@@ -32,23 +26,33 @@
       </div>
 
       <nav class="nav">
-        <button class="nav-item" data-page="overview">
+        <button class="nav-item" data-page="overview" data-tip="Overview|Everything at a glance, with problems at the top">
           <span>Overview</span><span class="nav-meta" id="navSummary"></span>
         </button>
-        <button class="nav-item" data-page="activity">
+        <button class="nav-item" data-page="activity" data-tip="Activity|What the watchdog did and why, plus all output combined">
           <span>Activity</span><span class="count" id="navUnseen" hidden></span>
         </button>
       </nav>
 
       <div class="side-scroll">
-        <section class="side-section">
-          <h3 class="side-h">Stacks</h3>
+        <section class="side-section" data-fold="stacks">
+          <h3 class="side-h" data-stacks-head tabindex="0" data-tip="Stacks|Services you start together with one click. Click to fold. Right-click a stack to edit or delete it.">
+            <span class="side-title">Stacks</span><span class="side-count"></span>
+            <button class="icon-btn mini" id="newStack" aria-label="New stack" data-tip="New stack">
+              <svg class="ico-line" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </h3>
           <div id="stacks"></div>
         </section>
-        <div id="groups"></div>
-        <button class="side-add" id="addSvc">
-          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> New service
-        </button>
+        <section class="side-section" data-fold="services">
+          <h3 class="side-h" data-services-head tabindex="0" data-tip="Services|Everything Kennel runs, by group. Click to fold. Right-click here to add a service or a group.">
+            <span class="side-title">Services</span><span class="side-count"></span>
+            <button class="icon-btn mini" id="addSvc" aria-label="New service" data-tip="New service">
+              <svg class="ico-line" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </h3>
+          <div id="groups"></div>
+        </section>
       </div>
 
       <footer class="sys" id="sys"></footer>

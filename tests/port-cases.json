@@ -1,0 +1,15 @@
+[
+  ["php -S 0.0.0.0:8000", 8000],
+  ["php -S 0.0.0.0:8085 router.php", 8085],
+  ["llama-server --host 0.0.0.0 --port 4269 -m model.gguf", 4269],
+  ["python main.py --listen 127.0.0.1 --port=8188", 8188],
+  ["npm run dev -- -p 3000", 3000],
+  ["node server.js http://localhost:5173/", 5173],
+  ["llama_date2night.bat", null],
+  ["run_nvidia_gpu_with_ComfyUI-manager_nocompile.bat", null],
+  ["php C:\\AIdev\\Date2Night\\php-app\\scripts\\ai_worker.php", null],
+  ["ssh -v -N -R 8188:127.0.0.1:8188 -R 4269:127.0.0.1:4269 date2night@203.0.113.10", null],
+  ["C:\\Windows\\System32\\OpenSSH\\ssh.exe -N -R 8188:127.0.0.1:8188 objify@203.0.113.20", null],
+  ["\"C:\\Program Files\\OpenSSH\\ssh.exe\" -N -R 8188:127.0.0.1:8188 host", null],
+  ["sshd-proxy -p 2222", 2222]
+]

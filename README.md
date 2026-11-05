@@ -5,7 +5,8 @@ the `start_tunnel.bat` `goto loop` scripts and the `for /l` worker loops. It sti
 commands and `.bat` files, but with no console windows. Output, health and restarts are all in one
 place.
 
-Built in Rust (Tauri 2 + tokio). One `Kennel.exe` (~12 MB). Idles at ~30 MB RAM.
+Built in Rust (Tauri 2 + tokio). Two files, kept side by side: `Kennel.exe` (the app, ~12 MB) and
+`kennel-runner.exe` (~0.5 MB, holds the running services). Idles at ~30 MB RAM.
 
 ## Run
 
@@ -14,6 +15,10 @@ bundled default and writes logs next to it in `logs\`.
 
 - **Closing the window keeps Kennel in the tray**, and your services keep running.
   Left-click the tray icon to reopen. Right-click it to start a stack, stop everything or quit.
+- **Quitting or updating Kennel doesn't stop your services.** They run inside `kennel-runner.exe`,
+  which Kennel starts on its own. Reopen Kennel and it picks them up again. While Kennel is closed,
+  nothing restarts a service that crashes. To stop everything, use *Stop all services* before quitting.
+  The runner exits by itself 30 s after nothing is running and Kennel is closed.
 - Launching it again just focuses the existing window.
 - **Portable mode:** put a `config\services.json` next to the exe, and Kennel uses that folder instead.
   `KENNEL_HOME` overrides both.
@@ -24,7 +29,7 @@ bundled default and writes logs next to it in `logs\`.
 cargo build --release
 ```
 
-Output: `target\release\kennel.exe`. Needs Rust (MSVC toolchain) and WebView2, which ships with Windows 11.
+Output: `target\release\kennel.exe` and `target\release\kennel-runner.exe`. Needs Rust (MSVC toolchain) and WebView2, which ships with Windows 11.
 The UI in `ui\` is embedded at compile time.
 
 ## How it replaces the batch files
@@ -38,23 +43,40 @@ The UI in `ui\` is embedded at compile time.
 | Starting something twice by mistake | Port check before start. A taken port shows as *running outside Kennel* |
 | Remembering start order | **Depends on**: tunnels wait for ComfyUI/llama, workers for their backend |
 | `_dodev.bat` | **Stacks**: Local dev, Host Date2Night, Host objify |
-| Orphaned python/php after a crash | Every service runs in a **Windows Job Object**. If Kennel dies, even when killed from Task Manager, its whole process tree goes with it |
+| Orphaned python/php after a crash | Every service runs in a **Windows Job Object** owned by the runner. Stopping a service takes its whole process tree down, and if the runner itself dies, even when killed from Task Manager, every service goes with it |
 
-Crash-loop guard: more than *N* crashes within the window, and the watchdog stops, marks the service
+Crash-loop guard: after *N* crashes within the window, the watchdog stops, marks the service
 **failed**, and shows a Windows notification. Fix the cause, then press **Reset**.
+
+Ports are read from the command (`:8000`, `--port 4269`), so you normally set them nowhere else.
+An HTTP health check can be just a path (`/system_stats`), which follows the service's port.
+
+`services.json` can be edited by hand or by a script while Kennel runs. Within a second Kennel applies
+the change as if it had been made in the app: new services appear (and start if set to auto-start),
+removed ones stop, and edited running ones show *Restart to apply*. A file with a mistake in it is
+ignored, and Activity says what's wrong.
+
+## Tests
+
+```
+cargo test --release
+node tests/port-detection.test.js
+```
 
 ## Code map
 
 - `src/supervisor.rs`: one tokio actor per service (spawn, watchdog, backoff, health, logs)
+- `src/host.rs`: the runner (`kennel-runner.exe`, entry point in `src/bin/`). Deliberately small: start, pass output on, report exits, kill. Everything else lives in the app, so it rarely needs an update
+- `src/runner.rs`: the app's connection to the runner (starts it when needed, reconnects)
 - `src/job.rs`: Job Object wrapper (the only `unsafe` besides the system-stats FFI)
-- `src/health.rs`: TCP / HTTP probes
+- `src/health.rs`: TCP / HTTP / HTTPS probes (HTTPS uses Windows' own TLS and accepts self-signed local certificates)
 - `src/main.rs`: window, tray, IPC commands
 - `src/demo.rs`: `Kennel.exe --demo flaky|worker|hang`, fake services for the Demo stack
 - `ui/`: the interface (plain HTML/CSS/JS)
 - `legacy-node/`: the first Node prototype, kept for reference. Safe to delete.
 
-## Not yet
+## Managing things in the app
 
-- Start with Windows (could use `tauri-plugin-autostart`)
-- Editing stacks in the UI (JSON only for now)
-- HTTPS health checks (local `http://` only)
+- **Stacks:** the + next to *Stacks*, or right-click a stack to start, stop, edit or delete it. The tray's *Start stack* menu follows.
+- **Groups:** right-click a group heading to rename it, add a new one, or delete an empty one. Drag services between groups.
+- **Services:** right-click for start/stop/restart, duplicate or remove.

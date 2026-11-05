@@ -4,30 +4,30 @@
 
 use crate::config::{self, Config, Group, HealthKind, Mode, Paths, Profile, ServiceCfg};
 use crate::health::{self, Probe};
-use crate::job::Job;
+use crate::runner::{Event, Runner};
 use crate::{now_ms, spawn};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{LineWriter, Write};
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const LOG_LINES: usize = 3000;
-const LOG_FILE_MAX: u64 = 5 * 1024 * 1024;
+// Per-service log file cap; the previous file is kept as <id>.log.1, so at most ~2× this on disk.
+const LOG_FILE_MAX: u64 = if cfg!(test) { 64 * 1024 } else { 5 * 1024 * 1024 };
 const MAX_LINE_BYTES: usize = 64 * 1024;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+// Process generations are unique across app restarts: an adopted process keeps its key.
+static GEN: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(now_ms() * 1000));
 // Everything except SGR colour codes, which the UI renders.
 static ANSI_NON_SGR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-9;?]*[A-La-ln-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]").unwrap()
@@ -96,6 +96,8 @@ pub struct Runtime {
     pub health: Option<Probe>,
     pub health_fails: u32,
     pub next_start_at: Option<u64>,
+    /// Running, but with a command/cwd/env that has since been edited: a restart applies it.
+    pub stale: bool,
     #[serde(skip)]
     pub want: bool,
 }
@@ -138,6 +140,8 @@ pub enum UiEvent {
     Log(LogLine),
     Event(WatchEvent),
     Alert(Alert),
+    /// services.json was edited outside Kennel and has been applied.
+    Reloaded,
 }
 
 pub struct Ctx {
@@ -147,6 +151,19 @@ pub struct Ctx {
     exe: String,
     events: Mutex<VecDeque<WatchEvent>>,
     pub notify_crashes: std::sync::atomic::AtomicBool,
+    runner: Runner,
+    /// True while connected to the runner and it has said which processes are still running.
+    runner_ready: watch::Sender<bool>,
+    /// Where each running process's output and exit go, by runner key.
+    routes: Mutex<HashMap<String, Route>>,
+}
+
+struct Route {
+    shared: Arc<Mutex<Shared>>,
+    tx: mpsc::UnboundedSender<Msg>,
+    gen: u64,
+    out: Splitter,
+    err: Splitter,
 }
 
 impl Ctx {
@@ -166,6 +183,21 @@ impl Ctx {
     }
 }
 
+/// The parts of a config that only take effect when the process (re)starts.
+#[derive(PartialEq, Serialize, serde::Deserialize)]
+struct Launch {
+    command: String,
+    cwd: Option<String>,
+    env: std::collections::BTreeMap<String, String>,
+    port: Option<u16>,
+}
+
+impl Launch {
+    fn of(cfg: &ServiceCfg) -> Self {
+        Launch { command: cfg.command.trim().to_string(), cwd: cfg.cwd.clone(), env: cfg.env.clone(), port: cfg.effective_port() }
+    }
+}
+
 pub struct Shared {
     pub cfg: ServiceCfg,
     pub rt: Runtime,
@@ -174,6 +206,9 @@ pub struct Shared {
     last_progress: bool,
     ready_re: Option<Regex>,
     log_file: Option<LineWriter<File>>,
+    log_bytes: u64,
+    /// What the current process was started with.
+    launched: Option<Launch>,
 }
 
 impl Shared {
@@ -186,7 +221,20 @@ impl Shared {
             crash_times: VecDeque::new(),
             last_progress: false,
             log_file: None,
+            log_bytes: 0,
+            launched: None,
         }
+    }
+
+    /// Opens the service log for appending, first moving it to .log.1 when over the cap.
+    fn open_log(&mut self, dir: &std::path::Path) {
+        let path = dir.join(format!("{}.log", self.cfg.id));
+        let mut size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > LOG_FILE_MAX && std::fs::rename(&path, path.with_extension("log.1")).is_ok() {
+            size = 0;
+        }
+        self.log_file = OpenOptions::new().create(true).append(true).open(&path).ok().map(LineWriter::new);
+        self.log_bytes = size;
     }
 
     fn set_cfg(&mut self, cfg: ServiceCfg) {
@@ -198,6 +246,7 @@ impl Shared {
         let mut rt = self.rt.clone();
         let since = now_ms().saturating_sub((self.cfg.watchdog.window_sec * 1000.0) as u64);
         rt.recent_crashes = self.crash_times.iter().filter(|&&t| t >= since).count() as u32;
+        rt.stale = rt.pid.is_some() && self.launched.as_ref().is_some_and(|l| *l != Launch::of(&self.cfg));
         Snapshot { cfg: self.cfg.clone(), rt }
     }
 }
@@ -212,7 +261,8 @@ fn compile_ready(p: &Option<String>) -> Option<Regex> {
 /// Returns true when the line matched the ready pattern while starting.
 fn push_line(shared: &Mutex<Shared>, ctx: &Ctx, stream: &'static str, text: String, progress: bool) -> bool {
     let (line, ready) = {
-        let mut sh = lock(shared);
+        let mut guard = lock(shared);
+        let sh = &mut *guard;
         let mut line = LogLine {
             n: SEQ.fetch_add(1, Ordering::Relaxed) + 1,
             t: now_ms(),
@@ -233,7 +283,14 @@ fn push_line(shared: &Mutex<Shared>, ctx: &Ctx, stream: &'static str, text: Stri
             }
             if let Some(f) = sh.log_file.as_mut() {
                 let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                let _ = writeln!(f, "{ts} [{stream}] {}", ANSI_SGR.replace_all(&line.x, ""));
+                let entry = format!("{ts} [{stream}] {}\n", ANSI_SGR.replace_all(&line.x, ""));
+                let _ = f.write_all(entry.as_bytes());
+                sh.log_bytes += entry.len() as u64;
+                // Rotate while running too: a server that logs every request runs for days.
+                if sh.log_bytes > LOG_FILE_MAX {
+                    sh.log_file = None;
+                    sh.open_log(&ctx.log_dir);
+                }
             }
         }
         sh.last_progress = progress;
@@ -259,6 +316,9 @@ pub enum Msg {
     Exited(u64, i64),
     Ready(u64),
     Health(u64, Probe),
+    Spawned(u64, u32),
+    /// A process the runner kept going while Kennel was closed.
+    Adopt { key: String, gen: u64, pid: u32, meta: serde_json::Value },
 }
 
 #[derive(Clone)]
@@ -303,22 +363,8 @@ impl ServiceHandle {
 }
 
 struct Proc {
-    pid: u32,
-    job: Option<Job>,
+    key: String,
     started: Instant,
-}
-
-fn kill(p: &Proc) {
-    if let Some(j) = &p.job {
-        j.terminate();
-    } else if p.pid != 0 {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &p.pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
 }
 
 struct Actor {
@@ -414,14 +460,14 @@ impl Actor {
                     self.stable_at = None;
                     if self.proc.is_some() && self.incident {
                         self.incident = false;
-                        let stable = self.with(|s| s.cfg.watchdog.stable_after_sec);
+                        let stable = self.with(|s| s.cfg.watchdog.stable_after_sec).max(5.0);
                         self.alert("recovered", format!("Running normally again for {} after the restart.", secs(stable)));
                     }
                 }
             }
         }
         if let Some(p) = &self.proc {
-            kill(p);
+            self.ctx.runner.kill(&p.key);
         }
     }
 
@@ -444,12 +490,22 @@ impl Actor {
                 }
             }
             Msg::Health(gen, p) => self.on_health(gen, p).await,
+            Msg::Spawned(gen, pid) => {
+                if gen == self.gen && self.proc.is_some() {
+                    self.with(|s| s.rt.pid = Some(pid));
+                    self.emit();
+                }
+            }
+            Msg::Adopt { key, gen, pid, meta } => self.adopt(key, gen, pid, meta),
             Msg::Close => {}
         }
     }
 
     async fn start(&mut self, reason: String) {
-        if self.proc.is_some() {
+        // Right after Kennel opens, wait for the runner, and let it hand back a process that kept running.
+        let mut ready = self.ctx.runner_ready.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|r| *r)).await;
+        if self.proc.is_some() || lock(&self.ctx.routes).values().any(|r| Arc::ptr_eq(&r.shared, &self.shared)) {
             return;
         }
         self.restart_at = None;
@@ -457,7 +513,7 @@ impl Actor {
             s.rt.next_start_at = None;
             s.rt.want = true;
         });
-        if let Some(port) = self.with(|s| s.cfg.port) {
+        if let Some(port) = self.with(|s| s.cfg.effective_port()) {
             let in_use = health::tcp("127.0.0.1", port, Duration::from_millis(800)).await.ok;
             if in_use {
                 // Our own previous instance can hold the port for a moment after being killed.
@@ -479,14 +535,9 @@ impl Actor {
 
     fn ensure_log_file(&self) {
         self.with(|s| {
-            if s.log_file.is_some() {
-                return;
+            if s.log_file.is_none() {
+                s.open_log(&self.ctx.log_dir);
             }
-            let path = self.ctx.log_dir.join(format!("{}.log", s.cfg.id));
-            if std::fs::metadata(&path).map(|m| m.len() > LOG_FILE_MAX).unwrap_or(false) {
-                let _ = std::fs::rename(&path, path.with_extension("log.1"));
-            }
-            s.log_file = OpenOptions::new().create(true).append(true).open(&path).ok().map(LineWriter::new);
         });
     }
 
@@ -504,34 +555,26 @@ impl Actor {
             .filter(|c| !c.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.ctx.home.clone());
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.raw_arg(format!("/d /s /c \"{}\"", cfg.command))
-            .current_dir(&cwd)
-            .env("PYTHONUNBUFFERED", "1")
-            .env("KENNEL_EXE", &self.ctx.exe)
-            .envs(&cfg.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW);
-
-        self.gen += 1;
+        self.gen = GEN.fetch_add(1, Ordering::Relaxed);
         let gen = self.gen;
-        let mut child = match tokio::process::Command::from(cmd).spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                self.sys(format!("Could not start: {e} (working directory {})", cwd.display()), "error");
-                self.proc = Some(Proc { pid: 0, job: None, started: Instant::now() });
-                let _ = self.tx.send(Msg::Exited(gen, -1));
-                return;
-            }
-        };
-        let pid = child.id().unwrap_or(0);
-        let job = Job::new().filter(|j| child.raw_handle().is_some_and(|h| j.assign(h)));
-        if job.is_none() {
-            self.sys("Could not attach a job object; stops will fall back to taskkill", "warn");
+        let key = format!("{}#{gen}", cfg.id);
+        let mut env = serde_json::json!({ "PYTHONUNBUFFERED": "1", "KENNEL_EXE": self.ctx.exe });
+        for (k, v) in &cfg.env {
+            env[k] = v.clone().into();
         }
-        self.proc = Some(Proc { pid, job, started: Instant::now() });
+        let launch = Launch::of(&cfg);
+        let meta = serde_json::json!({ "launch": launch, "started": now_ms() });
+        lock(&self.ctx.routes).insert(
+            key.clone(),
+            Route { shared: self.shared.clone(), tx: self.tx.clone(), gen, out: Splitter::default(), err: Splitter::default() },
+        );
+        self.proc = Some(Proc { key: key.clone(), started: Instant::now() });
+        if !self.ctx.runner.spawn(&key, &cfg.command, &cwd, env, meta) {
+            lock(&self.ctx.routes).remove(&key);
+            self.sys("Could not start: Kennel's runner isn't available (kennel-runner.exe should sit next to Kennel.exe)", "error");
+            let _ = self.tx.send(Msg::Exited(gen, -1));
+            return;
+        }
         self.ever_started = true;
         if self.incident {
             // Announce recovery only once the restart has stayed up for a while.
@@ -540,7 +583,8 @@ impl Actor {
         }
 
         let (has_ready, health_on) = self.with(|s| {
-            s.rt.pid = Some(pid);
+            s.rt.pid = None;
+            s.launched = Some(launch);
             s.rt.started_at = Some(now_ms());
             s.rt.ready_at = None;
             s.rt.health = None;
@@ -555,28 +599,35 @@ impl Actor {
             self.mark_ready(None);
         }
 
-        let readers: Vec<_> = [
-            child.stdout.take().map(|o| spawn(read_stream(o, "out", self.shared.clone(), self.ctx.clone(), self.tx.clone(), gen))),
-            child.stderr.take().map(|e| spawn(read_stream(e, "err", self.shared.clone(), self.ctx.clone(), self.tx.clone(), gen))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let tx = self.tx.clone();
-        spawn(async move {
-            let code = match child.wait().await {
-                Ok(s) => s.code().map(i64::from).unwrap_or(-1),
-                Err(_) => -1,
-            };
-            // Let the readers drain, but don't wait on a grandchild that kept the pipe open.
-            for r in readers {
-                let _ = tokio::time::timeout(Duration::from_secs(1), r).await;
-            }
-            let _ = tx.send(Msg::Exited(gen, code));
-        });
-
         if health_on {
             self.health_at = Some(Instant::now() + Duration::from_millis(1500));
+        }
+    }
+
+    /// Takes over a process that kept running in the runner while Kennel was closed.
+    fn adopt(&mut self, key: String, gen: u64, pid: u32, meta: serde_json::Value) {
+        if self.proc.is_some() {
+            return;
+        }
+        let started = meta["started"].as_u64().unwrap_or_else(now_ms);
+        let launched = serde_json::from_value::<Launch>(meta["launch"].clone()).ok();
+        self.gen = gen;
+        self.restart_at = None;
+        self.with(|s| s.rt.next_start_at = None);
+        self.proc = Some(Proc { key, started: Instant::now() - Duration::from_millis(now_ms().saturating_sub(started)) });
+        self.ever_started = true;
+        self.ensure_log_file();
+        let health_on = self.with(|s| {
+            s.rt.want = true;
+            s.rt.pid = Some(pid);
+            s.rt.started_at = Some(started);
+            s.launched = launched;
+            s.cfg.health.kind != HealthKind::None
+        });
+        self.sys(format!("Picked up the process that kept running while Kennel was closed (PID {pid})"), "info");
+        self.mark_ready(None);
+        if health_on {
+            self.health_at = Some(Instant::now() + Duration::from_millis(500));
         }
     }
 
@@ -597,7 +648,7 @@ impl Actor {
         }
         let Some(p) = self.proc.take() else { return };
         let ran = p.started.elapsed();
-        drop(p); // closes the job: anything the command left behind dies with it
+        drop(p);
         self.health_at = None;
         self.stable_at = None;
         self.with(|s| {
@@ -689,8 +740,8 @@ impl Actor {
             s.crash_times.push_back(now);
             s.crash_times.len() as u32
         });
-        if w.max_restarts > 0 && n > w.max_restarts {
-            let window = dur(Duration::from_secs_f64(w.window_sec));
+        if w.max_restarts > 0 && n >= w.max_restarts {
+            let window = secs(w.window_sec);
             self.set_want(false);
             self.set_state(State::Failed, Some(format!("{n} crashes in {window}. The watchdog stopped retrying.")));
             self.sys(format!("Gave up after {n} crashes in {window}. Fix the cause, then reset."), "error");
@@ -733,7 +784,7 @@ impl Actor {
         }
         self.set_state(State::Stopping, None);
         if let Some(p) = &self.proc {
-            kill(p);
+            self.ctx.runner.kill(&p.key);
         }
     }
 
@@ -748,7 +799,7 @@ impl Actor {
         self.set_want(true);
         self.set_state(State::Stopping, Some("Restarting".into()));
         if let Some(p) = &self.proc {
-            kill(p);
+            self.ctx.runner.kill(&p.key);
         }
     }
 
@@ -765,7 +816,8 @@ impl Actor {
     }
 
     fn spawn_probe(&self) {
-        let (h, port) = self.with(|s| (s.cfg.health.clone(), s.cfg.port));
+        // Probe the port the process was started with: an unsaved-to-process port edit isn't live yet.
+        let (h, port) = self.with(|s| (s.cfg.health.clone(), s.launched.as_ref().map_or(s.cfg.effective_port(), |l| l.port)));
         if h.kind == HealthKind::None {
             return;
         }
@@ -814,13 +866,14 @@ impl Actor {
                 s.rt.health_fails
             });
             if fails >= h.failures_before_restart {
+                let auto_restart = h.restart_on_unhealthy && self.with(|s| s.cfg.watchdog.mode) != Mode::Never;
                 if state != State::Unhealthy {
                     self.set_state(State::Unhealthy, Some(format!("{fails} failed health checks: {err}")));
                     self.sys(format!("Health check failing ({err})"), "warn");
                 }
                 if !self.incident {
                     self.incident = true;
-                    if h.restart_on_unhealthy {
+                    if auto_restart {
                         self.alert("stopped responding", format!("{fails} health checks in a row failed ({err}). Restarting it now."));
                     } else {
                         self.alert(
@@ -829,10 +882,10 @@ impl Actor {
                         );
                     }
                 }
-                if h.restart_on_unhealthy {
+                if auto_restart {
                     if self.register_crash() {
                         if let Some(p) = &self.proc {
-                            kill(p);
+                            self.ctx.runner.kill(&p.key);
                         }
                         return;
                     }
@@ -850,32 +903,16 @@ impl Actor {
     }
 }
 
-async fn read_stream<R: AsyncRead + Unpin>(
-    mut r: R,
-    stream: &'static str,
-    shared: Arc<Mutex<Shared>>,
-    ctx: Arc<Ctx>,
-    tx: mpsc::UnboundedSender<Msg>,
-    gen: u64,
-) {
-    let emit = |bytes: &[u8], progress: bool| {
-        let text = String::from_utf8_lossy(bytes);
-        let text = ANSI_NON_SGR.replace_all(&text, "");
-        if text.trim().is_empty() {
-            return;
-        }
-        if push_line(&shared, &ctx, stream, text.into_owned(), progress) {
-            let _ = tx.send(Msg::Ready(gen));
-        }
-    };
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut pending: Vec<u8> = Vec::new();
-    loop {
-        let n = match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        pending.extend_from_slice(&buf[..n]);
+/// Cuts process output into lines. A lone \r means a progress bar redrawing its line.
+#[derive(Default)]
+struct Splitter {
+    pending: Vec<u8>,
+}
+
+impl Splitter {
+    fn feed(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8], bool)) {
+        self.pending.extend_from_slice(bytes);
+        let pending = &self.pending;
         let (mut start, mut i) = (0, 0);
         while i < pending.len() {
             match pending[i] {
@@ -885,7 +922,7 @@ async fn read_stream<R: AsyncRead + Unpin>(
                     start = i;
                 }
                 b'\r' => {
-                    // A lone \r means a progress bar redrawing its line; \r\n is a normal line end.
+                    // \r\n is a normal line end; wait for the next byte to know which it is.
                     let Some(&next) = pending.get(i + 1) else { break };
                     emit(&pending[start..i], next != b'\n');
                     i += if next == b'\n' { 2 } else { 1 };
@@ -894,14 +931,29 @@ async fn read_stream<R: AsyncRead + Unpin>(
                 _ => i += 1,
             }
         }
-        pending.drain(..start);
-        if pending.len() > MAX_LINE_BYTES {
-            emit(&pending, false);
-            pending.clear();
+        self.pending.drain(..start);
+        if self.pending.len() > MAX_LINE_BYTES {
+            emit(&self.pending, false);
+            self.pending.clear();
         }
     }
-    if !pending.is_empty() {
-        emit(&pending, false);
+
+    fn finish(&mut self, mut emit: impl FnMut(&[u8], bool)) {
+        if !self.pending.is_empty() {
+            emit(&self.pending, false);
+            self.pending.clear();
+        }
+    }
+}
+
+fn emit_line(route: &Route, ctx: &Ctx, stream: &'static str, bytes: &[u8], progress: bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let text = ANSI_NON_SGR.replace_all(&text, "");
+    if text.trim().is_empty() {
+        return;
+    }
+    if push_line(&route.shared, ctx, stream, text.into_owned(), progress) {
+        let _ = route.tx.send(Msg::Ready(route.gen));
     }
 }
 
@@ -918,6 +970,16 @@ pub struct Supervisor {
     pub ctx: Arc<Ctx>,
     inner: Mutex<Inner>,
     config_path: PathBuf,
+    /// Modified time of services.json as Kennel last read or wrote it.
+    config_mtime: Mutex<Option<std::time::SystemTime>>,
+}
+
+fn same<T: Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+fn mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 #[derive(Serialize)]
@@ -943,15 +1005,41 @@ impl Supervisor {
             exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             events: Mutex::new(VecDeque::new()),
             notify_crashes: std::sync::atomic::AtomicBool::new(cfg.notify_crashes),
+            runner: Runner::default(),
+            runner_ready: watch::Sender::new(false),
+            routes: Mutex::new(HashMap::new()),
         });
-        let services = cfg.services.into_iter().map(|c| spawn_service(c, ctx.clone())).collect();
+        let mut tidied = false;
+        let services = cfg
+            .services
+            .into_iter()
+            .map(|mut c| {
+                let before = serde_json::to_string(&c).ok();
+                c.normalize();
+                tidied |= before != serde_json::to_string(&c).ok();
+                spawn_service(c, ctx.clone())
+            })
+            .collect();
         let sup = Arc::new(Supervisor {
             ctx,
             inner: Mutex::new(Inner { app_name: cfg.app_name, groups: cfg.groups, profiles: cfg.profiles, services }),
             config_path: paths.config.clone(),
+            config_mtime: Mutex::new(mtime(&paths.config)),
         });
+        let (events, rx) = mpsc::unbounded_channel();
+        let (this, home) = (sup.clone(), paths.home.clone());
+        spawn(async move { this.ctx.runner.run(home, events).await });
+        spawn(sup.clone().dispatch(rx));
+        // Persist the tidy-up (ports/links Kennel derives itself) so the file matches what's shown.
+        if tidied {
+            if let Err(e) = sup.save() {
+                sup.ctx.event(None, "warn", format!("Couldn't tidy services.json: {e}"));
+            }
+        }
         let watcher = sup.clone();
         spawn(async move { watcher.watch_external().await });
+        let watcher = sup.clone();
+        spawn(async move { watcher.watch_config().await });
         Ok(sup)
     }
 
@@ -968,6 +1056,7 @@ impl Supervisor {
     }
 
     pub fn set_notify_crashes(&self, on: bool) -> Result<(), String> {
+        self.check_unchanged()?;
         self.ctx.notify_crashes.store(on, Ordering::Relaxed);
         self.save()
     }
@@ -1019,11 +1108,24 @@ impl Supervisor {
             services: inner.services.iter().map(|h| h.cfg()).collect(),
         };
         drop(inner);
-        config::save(&self.config_path, &cfg)
+        self.check_unchanged()?;
+        config::save(&self.config_path, &cfg)?;
+        *lock(&self.config_mtime) = mtime(&self.config_path);
+        Ok(())
     }
 
-    pub fn upsert(&self, cfg: ServiceCfg, create: bool) -> Result<(), String> {
+    /// Called before any edit, so a refused save never leaves memory and file disagreeing.
+    fn check_unchanged(&self) -> Result<(), String> {
+        if mtime(&self.config_path) != *lock(&self.config_mtime) {
+            return Err("services.json was just changed outside Kennel and hasn't been loaded yet (if it has an error, Activity says what). This change wasn't saved.".into());
+        }
+        Ok(())
+    }
+
+    pub fn upsert(&self, mut cfg: ServiceCfg, create: bool) -> Result<(), String> {
         cfg.validate()?;
+        self.check_unchanged()?;
+        cfg.normalize();
         match (self.get(&cfg.id), create) {
             (Some(_), true) => return Err(format!("A service with ID \"{}\" already exists", cfg.id)),
             (None, false) => return Err("That service no longer exists".into()),
@@ -1048,7 +1150,80 @@ impl Supervisor {
         lock(&self.inner).groups.clone()
     }
 
+    pub fn create_group(&self, name: &str) -> Result<Group, String> {
+        self.check_unchanged()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("A group needs a name".into());
+        }
+        let group = {
+            let mut inner = lock(&self.inner);
+            if inner.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
+                return Err("Another group already has that name".into());
+            }
+            let used: HashSet<String> = inner
+                .groups
+                .iter()
+                .map(|g| g.id.clone())
+                .chain(inner.services.iter().map(|h| h.cfg().group))
+                .collect();
+            let group = Group { id: unique_slug(name, |s| used.contains(s)), name: name.to_string() };
+            inner.groups.push(group.clone());
+            group
+        };
+        self.save()?;
+        Ok(group)
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<(), String> {
+        self.check_unchanged()?;
+        if self.handles().iter().any(|h| h.cfg().group == id) {
+            return Err("Move its services to another group first".into());
+        }
+        lock(&self.inner).groups.retain(|g| g.id != id);
+        self.save()
+    }
+
+    /// Creates (empty `id`) or replaces a stack.
+    pub fn save_profile(&self, mut p: Profile) -> Result<(), String> {
+        self.check_unchanged()?;
+        p.name = p.name.trim().to_string();
+        if p.name.is_empty() {
+            return Err("A stack needs a name".into());
+        }
+        let mut seen = HashSet::new();
+        p.services.retain(|s| seen.insert(s.clone()));
+        if p.services.is_empty() {
+            return Err("Pick at least one service".into());
+        }
+        if let Some(missing) = p.services.iter().find(|s| self.get(s).is_none()) {
+            return Err(format!("Unknown service \"{missing}\""));
+        }
+        p.description = p.description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        {
+            let mut inner = lock(&self.inner);
+            if inner.profiles.iter().any(|o| o.id != p.id && o.name.eq_ignore_ascii_case(&p.name)) {
+                return Err("Another stack already has that name".into());
+            }
+            if p.id.is_empty() {
+                p.id = unique_slug(&p.name, |s| inner.profiles.iter().any(|o| o.id == s));
+                inner.profiles.push(p);
+            } else {
+                let slot = inner.profiles.iter_mut().find(|o| o.id == p.id).ok_or("That stack no longer exists")?;
+                *slot = p;
+            }
+        }
+        self.save()
+    }
+
+    pub fn delete_profile(&self, id: &str) -> Result<(), String> {
+        self.check_unchanged()?;
+        lock(&self.inner).profiles.retain(|p| p.id != id);
+        self.save()
+    }
+
     pub fn rename_group(&self, id: &str, name: &str) -> Result<(), String> {
+        self.check_unchanged()?;
         let name = name.trim();
         if name.is_empty() {
             return Err("A group needs a name".into());
@@ -1065,7 +1240,9 @@ impl Supervisor {
     }
 
     pub fn move_service(&self, id: &str, group: &str) -> Result<(), String> {
-        if !lock(&self.inner).groups.iter().any(|g| g.id == group) {
+        self.check_unchanged()?;
+        let known = lock(&self.inner).groups.iter().any(|g| g.id == group) || self.handles().iter().any(|h| h.cfg().group == group);
+        if !known {
             return Err("That group doesn't exist".into());
         }
         let h = self.get(id).ok_or("No such service")?;
@@ -1079,6 +1256,7 @@ impl Supervisor {
     }
 
     pub async fn remove(&self, id: &str) -> Result<(), String> {
+        self.check_unchanged()?;
         let h = self.get(id).ok_or("No such service")?;
         let (tx, rx) = oneshot::channel();
         h.send(Msg::Stop(Some(tx)));
@@ -1089,6 +1267,9 @@ impl Supervisor {
             inner.services.retain(|s| lock(&s.shared).cfg.id != id);
             for p in &mut inner.profiles {
                 p.services.retain(|s| s != id);
+            }
+            for h in &inner.services {
+                lock(&h.shared).cfg.depends_on.retain(|d| d != id);
             }
         }
         self.save()
@@ -1114,7 +1295,7 @@ impl Supervisor {
                     self.start_with_deps(d.id(), seen).await;
                 }
             }
-            if h.is_up() || h.is_active() {
+            if (h.is_up() && h.state() != State::External) || h.is_active() {
                 return;
             }
             let pending = |deps: &[ServiceHandle]| deps.iter().filter(|d| !d.is_up()).map(|d| d.name()).collect::<Vec<_>>();
@@ -1168,6 +1349,172 @@ impl Supervisor {
         }
     }
 
+    /// Passes what the runner reports on to the services.
+    async fn dispatch(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Event>) {
+        while let Some(ev) = rx.recv().await {
+            let ctx = &self.ctx;
+            match ev {
+                Event::Hello(procs) => {
+                    // After a reconnect: anything the runner no longer has is gone (the runner itself
+                    // died and its job objects took the processes with it).
+                    let gone: Vec<Route> = {
+                        let mut routes = lock(&ctx.routes);
+                        let keys: Vec<String> = routes.keys().filter(|k| !procs.iter().any(|p| &p.0 == *k)).cloned().collect();
+                        keys.iter().filter_map(|k| routes.remove(k)).collect()
+                    };
+                    if !gone.is_empty() {
+                        ctx.event(None, "error", "Kennel's runner stopped unexpectedly and took the running services with it.".into());
+                    }
+                    for r in gone {
+                        let _ = r.tx.send(Msg::Exited(r.gen, -1));
+                    }
+                    for (key, pid, meta) in procs {
+                        if lock(&ctx.routes).contains_key(&key) {
+                            continue;
+                        }
+                        let Some((id, gen)) = key.rsplit_once('#').and_then(|(id, g)| Some((id.to_string(), g.parse::<u64>().ok()?))) else {
+                            continue;
+                        };
+                        let Some(h) = self.get(&id) else {
+                            // Its service was deleted while Kennel was closed.
+                            ctx.runner.kill(&key);
+                            continue;
+                        };
+                        let route = Route { shared: h.shared.clone(), tx: h.tx.clone(), gen, out: Splitter::default(), err: Splitter::default() };
+                        lock(&ctx.routes).insert(key.clone(), route);
+                        h.send(Msg::Adopt { key, gen, pid, meta });
+                    }
+                    ctx.runner_ready.send_replace(true);
+                }
+                Event::Spawned(key, pid) => {
+                    if let Some(r) = lock(&ctx.routes).get(&key) {
+                        let _ = r.tx.send(Msg::Spawned(r.gen, pid));
+                    }
+                }
+                Event::Failed(key, error) => {
+                    if let Some(r) = lock(&ctx.routes).remove(&key) {
+                        let _ = r.tx.send(Msg::Sys(format!("Could not start: {error}"), "error"));
+                        let _ = r.tx.send(Msg::Exited(r.gen, -1));
+                    }
+                }
+                Event::Out(key, stream, data) => {
+                    let mut routes = lock(&ctx.routes);
+                    let Some(r) = routes.get_mut(&key) else { continue };
+                    let mut split = std::mem::take(if stream == "err" { &mut r.err } else { &mut r.out });
+                    split.feed(data.as_bytes(), |b, progress| emit_line(r, ctx, stream, b, progress));
+                    *(if stream == "err" { &mut r.err } else { &mut r.out }) = split;
+                }
+                Event::Exit(key, code) => {
+                    let Some(mut r) = lock(&ctx.routes).remove(&key) else { continue };
+                    for (stream, mut split) in [("out", std::mem::take(&mut r.out)), ("err", std::mem::take(&mut r.err))] {
+                        split.finish(|b, progress| emit_line(&r, ctx, stream, b, progress));
+                    }
+                    let _ = r.tx.send(Msg::Exited(r.gen, code));
+                }
+                // Reconnecting; the next Hello says what survived.
+                Event::Lost => {
+                    ctx.runner_ready.send_replace(false);
+                }
+            }
+        }
+    }
+
+    /// Picks up edits made to services.json by hand or by a script.
+    async fn watch_config(self: Arc<Self>) {
+        let mut rejected = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = mtime(&self.config_path);
+            if now == *lock(&self.config_mtime) || now == rejected {
+                continue;
+            }
+            // Let the editor finish writing before reading.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match self.reload() {
+                Ok(()) => rejected = None,
+                Err(e) => {
+                    rejected = now;
+                    let e = e.replace(&format!("{}: ", self.config_path.display()), "");
+                    self.ctx.event(None, "warn", format!("services.json was changed but can't be used, so Kennel keeps the current settings: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Applies services.json as it is on disk, as if each change had been made in the app:
+    /// new services are added (and started if set to auto-start), removed ones are stopped,
+    /// and edited ones take the new settings (a running one shows "Restart to apply").
+    pub fn reload(self: &Arc<Self>) -> Result<(), String> {
+        let stamp = mtime(&self.config_path);
+        let cfg = config::load(&self.config_path)?;
+        let mut ids = HashSet::new();
+        for c in &cfg.services {
+            c.validate().map_err(|e| format!("service \"{}\": {e}", c.id))?;
+            if !ids.insert(c.id.as_str()) {
+                return Err(format!("two services have the ID \"{}\"", c.id));
+            }
+        }
+        let (mut added, mut changed) = (Vec::new(), 0);
+        let (removed, layout_changed) = {
+            let mut inner = lock(&self.inner);
+            let mut old = std::mem::take(&mut inner.services);
+            for mut c in cfg.services {
+                c.normalize();
+                match old.iter().position(|h| h.id() == c.id) {
+                    Some(i) => {
+                        let h = old.remove(i);
+                        let mut s = lock(&h.shared);
+                        if !same(&s.cfg, &c) {
+                            s.set_cfg(c);
+                            changed += 1;
+                            self.ctx.send(UiEvent::Service(s.snapshot()));
+                        }
+                        drop(s);
+                        inner.services.push(h);
+                    }
+                    None => {
+                        let h = spawn_service(c, self.ctx.clone());
+                        added.push(h.clone());
+                        inner.services.push(h);
+                    }
+                }
+            }
+            let layout_changed = inner.app_name != cfg.app_name || !same(&inner.groups, &cfg.groups) || !same(&inner.profiles, &cfg.profiles);
+            inner.app_name = cfg.app_name;
+            inner.groups = cfg.groups;
+            inner.profiles = cfg.profiles;
+            (old, layout_changed)
+        };
+        self.ctx.notify_crashes.store(cfg.notify_crashes, Ordering::Relaxed);
+        *lock(&self.config_mtime) = stamp;
+        if added.is_empty() && removed.is_empty() && changed == 0 && !layout_changed {
+            return Ok(());
+        }
+        let removed_count = removed.len();
+        for h in removed {
+            spawn(async move {
+                let (tx, rx) = oneshot::channel();
+                h.send(Msg::Stop(Some(tx)));
+                let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+                h.send(Msg::Close);
+            });
+        }
+        for h in &added {
+            if h.cfg().autostart {
+                self.start(h.id());
+            }
+        }
+        let mut what = Vec::new();
+        for (n, word) in [(added.len(), "added"), (removed_count, "removed"), (changed, "changed")] {
+            if n > 0 {
+                what.push(format!("{n} {word}"));
+            }
+        }
+        self.ctx.event(None, "info", format!("Loaded edits to services.json{}", if what.is_empty() { String::new() } else { format!(": {}", what.join(", ")) }));
+        self.ctx.send(UiEvent::Reloaded);
+        Ok(())
+    }
+
     /// Notice when a port that blocked a start ("running outside Kennel") frees up.
     async fn watch_external(&self) {
         loop {
@@ -1175,7 +1522,7 @@ impl Supervisor {
             for h in self.handles() {
                 let (state, port) = {
                     let s = lock(&h.shared);
-                    (s.rt.state, s.cfg.port)
+                    (s.rt.state, s.cfg.effective_port())
                 };
                 let (State::External, Some(port)) = (state, port) else { continue };
                 if !health::tcp("127.0.0.1", port, Duration::from_millis(800)).await.ok {
@@ -1230,20 +1577,341 @@ fn spawn_service(cfg: ServiceCfg, ctx: Arc<Ctx>) -> ServiceHandle {
     ServiceHandle { shared, tx }
 }
 
-fn secs(s: f64) -> String {
-    if s < 10.0 && s.fract() != 0.0 {
-        format!("{s:.1}s")
-    } else {
-        dur(Duration::from_secs_f64(s.max(0.0)))
+/// "Host Date2Night" → "host-date2night", with -2, -3… appended while `taken`.
+fn unique_slug(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut base = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.ends_with('-') {
+            base.push('-');
+        }
     }
+    let base = match base.trim_matches('-') {
+        "" => "item".to_string(),
+        b => b.to_string(),
+    };
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
 }
 
+/// A configured number of seconds, worded like `secs` in ui/app.js.
+fn secs(v: f64) -> String {
+    let v = v.max(0.0);
+    if v < 60.0 {
+        let t = format!("{v:.1}");
+        return format!("{}s", t.trim_end_matches(".0"));
+    }
+    let whole = v as u64;
+    if v.fract() == 0.0 && whole % 3600 == 0 {
+        let h = whole / 3600;
+        return format!("{h} hour{}", if h == 1 { "" } else { "s" });
+    }
+    if v.fract() == 0.0 && whole % 60 == 0 {
+        return format!("{} min", whole / 60);
+    }
+    dur(Duration::from_secs_f64(v))
+}
+
+/// An elapsed time, worded like `dur` in ui/app.js.
 pub fn dur(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..=59 => format!("{s}s"),
-        60..=3599 if s % 60 == 0 => format!("{} min", s / 60),
         60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
-        _ => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+        3600..=86399 => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+        _ => format!("{}d {}h", s / 86400, (s % 86400) / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(name: &str, command: &str, watchdog: serde_json::Value) -> (Arc<Supervisor>, mpsc::UnboundedReceiver<UiEvent>, PathBuf) {
+        let home = std::env::temp_dir().join(format!("kennel-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        let cfg = serde_json::json!({
+            "groups": [{ "id": "t", "name": "Test" }],
+            "services": [{ "id": "svc", "name": "Test service", "group": "t", "command": command, "cwd": home, "watchdog": watchdog }]
+        });
+        let config = home.join("config").join("services.json");
+        std::fs::write(&config, cfg.to_string()).unwrap();
+        let paths = Paths { config, logs: home.join("logs"), home: home.clone() };
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Supervisor::new(&paths, tx).unwrap(), rx, home)
+    }
+
+    async fn alerts_until(rx: &mut mpsc::UnboundedReceiver<UiEvent>, secs: u64, stop_at: &str) -> Vec<Alert> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while let Ok(Some(ev)) = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), rx.recv()).await {
+            if let UiEvent::Alert(a) = ev {
+                let done = a.title.ends_with(stop_at);
+                out.push(a);
+                if done {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn crash_loop_notifies_once_then_gives_up() {
+        tauri::async_runtime::block_on(async {
+            let (sup, mut rx, home) = setup(
+                "loop",
+                "echo boom & exit /b 3",
+                serde_json::json!({ "mode": "always", "restartDelaySec": 0.2, "backoffMultiplier": 1, "maxRestarts": 3, "windowSec": 60 }),
+            );
+            sup.start("svc".into());
+            let alerts = alerts_until(&mut rx, 20, "keeps crashing").await;
+            let titles: Vec<_> = alerts.iter().map(|a| a.title.as_str()).collect();
+            assert_eq!(titles, ["Test service crashed", "Test service keeps crashing"], "{alerts:#?}");
+            assert!(alerts[0].body.contains("Exited with code 3") && alerts[0].body.ends_with("Restarting it now."), "{}", alerts[0].body);
+            assert!(alerts[1].body.contains("stopped restarting it"), "{}", alerts[1].body);
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+
+    #[test]
+    fn crash_then_stable_run_notifies_recovery() {
+        tauri::async_runtime::block_on(async {
+            // First run crashes and leaves a marker; the restart then stays up.
+            let (sup, mut rx, home) = setup(
+                "recover",
+                "if exist ran.flag (ping -n 30 127.0.0.1 >nul) else (echo x>ran.flag & exit /b 1)",
+                serde_json::json!({ "mode": "always", "restartDelaySec": 2, "stableAfterSec": 5 }),
+            );
+            sup.start("svc".into());
+            let alerts = alerts_until(&mut rx, 30, "recovered").await;
+            let titles: Vec<_> = alerts.iter().map(|a| a.title.as_str()).collect();
+            assert_eq!(titles, ["Test service crashed", "Test service recovered"], "{alerts:#?}");
+            assert!(alerts[0].body.ends_with("Restarting it in 2s."), "{}", alerts[0].body);
+            assert!(alerts[1].body.starts_with("Running normally again for 5s"), "{}", alerts[1].body);
+            sup.stop_all().await;
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+    #[test]
+    fn editing_a_service_saves_command_and_port() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("edit", "php -S 0.0.0.0:8002 router.php", serde_json::json!({}));
+            // What the settings form sends: the snapshot's config, edited, with cleared fields omitted.
+            let mut cfg = serde_json::to_value(&sup.get("svc").unwrap().cfg()).unwrap();
+            cfg["command"] = "php -S 0.0.0.0:8085 router.php".into();
+            cfg["port"] = 8085.into();
+            cfg["dependsOn"] = serde_json::json!([]);
+            cfg.as_object_mut().unwrap().remove("url");
+            let cfg: ServiceCfg = serde_json::from_value(cfg).unwrap();
+            sup.upsert(cfg, false).unwrap();
+            let saved = config::load(&home.join("config").join("services.json")).unwrap();
+            assert_eq!(saved.services[0].command, "php -S 0.0.0.0:8085 router.php");
+                        // 8085 is in the command, so it isn't stored separately; Kennel derives it.
+            assert_eq!(saved.services[0].port, None);
+            assert_eq!(sup.get("svc").unwrap().cfg().effective_port(), Some(8085));
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+    #[test]
+    fn editing_a_running_command_marks_it_stale_until_restart() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("stale", "ping -n 30 127.0.0.1 >nul", serde_json::json!({}));
+            sup.start("svc".into());
+            let h = sup.get("svc").unwrap();
+            for _ in 0..50 {
+                if h.snapshot().rt.pid.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!h.snapshot().rt.stale);
+            let mut cfg = h.cfg();
+            cfg.command = "ping -n 31 127.0.0.1 >nul".into();
+            sup.upsert(cfg, false).unwrap();
+            assert!(h.snapshot().rt.stale, "running the old command after an edit");
+            sup.stop_all().await;
+            assert!(!h.snapshot().rt.stale, "nothing to apply once stopped");
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+
+    #[test]
+    fn never_overwrites_edits_made_outside_kennel() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("guard", "echo hi", serde_json::json!({}));
+            let file = home.join("config").join("services.json");
+            std::thread::sleep(Duration::from_millis(50));
+            let mut edited: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            edited["profiles"] = serde_json::json!([{ "id": "new", "name": "Added by hand", "services": [] }]);
+            std::fs::write(&file, edited.to_string()).unwrap();
+
+            let err = sup.set_notify_crashes(false).unwrap_err();
+            assert!(err.contains("changed outside Kennel"), "{err}");
+            assert!(std::fs::read_to_string(&file).unwrap().contains("Added by hand"), "hand edit survived");
+            assert!(sup.notify_crashes(), "nothing changed in memory either");
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+
+    #[test]
+    fn services_outlive_the_app_and_are_picked_up_again() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("adopt", "ping -n 60 127.0.0.1", serde_json::json!({ "mode": "always" }));
+            sup.start("svc".into());
+            let h = sup.get("svc").unwrap();
+            let pid = async {
+                for _ in 0..50 {
+                    if let Some(pid) = h.snapshot().rt.pid {
+                        return pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                panic!("never got a pid");
+            }
+            .await;
+
+            // A second app instance on the same home, as after quitting and reopening Kennel.
+            let paths = Paths { config: home.join("config").join("services.json"), logs: home.join("logs"), home: home.clone() };
+            let (tx, _rx2) = mpsc::unbounded_channel();
+            let again = Supervisor::new(&paths, tx).unwrap();
+            again.start("svc".into());
+            let h2 = again.get("svc").unwrap();
+            for _ in 0..50 {
+                if h2.snapshot().rt.pid.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(h2.snapshot().rt.pid, Some(pid), "the same process, not a second one");
+            assert_eq!(h2.state(), State::Running);
+            // Longer than any socket timeout: the connection must stay up.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            assert_eq!(h2.snapshot().rt.pid, Some(pid), "still the same process");
+            assert!(lock(&h2.shared).logs.iter().any(|l| l.x.contains("Reply from 127.0.0.1")), "output keeps flowing");
+            again.stop_all().await;
+            assert_eq!(h2.state(), State::Stopped);
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+
+    #[test]
+    fn applies_edits_made_to_the_file() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("reload", "echo hi", serde_json::json!({}));
+            let file = home.join("config").join("services.json");
+            let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let mut edited = read();
+            let mut extra = edited["services"][0].clone();
+            extra["id"] = "added".into();
+            extra["name"] = "Added by script".into();
+            edited["services"].as_array_mut().unwrap().push(extra);
+            edited["services"][0]["command"] = "echo changed".into();
+            std::fs::write(&file, edited.to_string()).unwrap();
+            sup.reload().unwrap();
+            assert_eq!(sup.get("added").unwrap().name(), "Added by script");
+            assert_eq!(sup.get("svc").unwrap().cfg().command, "echo changed");
+            sup.set_notify_crashes(false).unwrap();
+
+            let mut edited = read();
+            edited["services"].as_array_mut().unwrap().retain(|s| s["id"] != "added");
+            std::fs::write(&file, edited.to_string()).unwrap();
+            sup.reload().unwrap();
+            assert!(sup.get("added").is_none());
+
+            std::fs::write(&file, "{ not json").unwrap();
+            assert!(sup.reload().is_err());
+            assert!(sup.get("svc").is_some(), "a broken file leaves the running setup alone");
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+
+    #[test]
+    fn groups_and_stacks_can_be_managed() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("manage", "echo hi", serde_json::json!({}));
+            let gpu = sup.create_group("GPU boxes").unwrap();
+            assert!(sup.create_group("gpu BOXES").is_err(), "names are unique, ignoring case");
+            assert_eq!(gpu.id, "gpu-boxes");
+            assert!(sup.groups().iter().any(|g| g.id == gpu.id));
+            assert!(sup.delete_group("t").is_err(), "group t still holds svc");
+            sup.delete_group(&gpu.id).unwrap();
+
+            let stack = |id: &str, name: &str, services: &[&str]| config::Profile {
+                id: id.into(),
+                name: name.into(),
+                description: Some("  ".into()),
+                services: services.iter().map(|s| s.to_string()).collect(),
+            };
+            sup.save_profile(stack("", "Host Date2Night", &["svc", "svc"])).unwrap();
+            let p = sup.profiles().into_iter().next().unwrap();
+            assert_eq!((p.id.as_str(), p.services.len(), p.description.clone()), ("host-date2night", 1, None));
+            assert!(sup.save_profile(stack("", "Empty", &[])).is_err());
+            assert!(sup.save_profile(stack("", "Ghost", &["nope"])).is_err());
+            sup.save_profile(stack("host-date2night", "Renamed", &["svc"])).unwrap();
+            assert_eq!(sup.profiles()[0].name, "Renamed");
+            sup.delete_profile("host-date2night").unwrap();
+            assert!(sup.profiles().is_empty());
+
+            let saved = config::load(&home.join("config").join("services.json")).unwrap();
+            assert!(saved.profiles.is_empty() && saved.groups.len() == 1, "every change was written");
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+    #[test]
+    fn log_files_and_buffers_stay_bounded_for_chatty_processes() {
+        tauri::async_runtime::block_on(async {
+            // ~3,500 lines of ~90 bytes: several times the test cap (64 KB) and over the 3,000-line buffer.
+            let (sup, _rx, home) = setup(
+                "rotate",
+                "for /l %i in (1,1,3500) do @echo request %i GET /js/sync.js?v=20261022 200 padding-padding-padding-padding",
+                serde_json::json!({ "mode": "never" }),
+            );
+            sup.start("svc".into());
+            let h = sup.get("svc").unwrap();
+            for _ in 0..300 {
+                if h.snapshot().rt.last_exit.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(h.snapshot().rt.last_exit.is_some(), "process finished");
+            let log = home.join("logs").join("svc.log");
+            let old = home.join("logs").join("svc.log.1");
+            let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            assert!(size(&old) > 0, "rotated at least once");
+            assert!(size(&log) <= LOG_FILE_MAX + 512 && size(&old) <= LOG_FILE_MAX + 512, "{} / {}", size(&log), size(&old));
+            assert!(lock(&h.shared).logs.len() <= LOG_LINES);
+            let _ = std::fs::remove_dir_all(home);
+        });
+    }
+    #[test]
+    fn creating_a_service_from_the_new_service_form_saves_it() {
+        tauri::async_runtime::block_on(async {
+            let (sup, _rx, home) = setup("create", "echo hi", serde_json::json!({}));
+            // The shape ui/app.js collectForm sends for a new service (cleared fields omitted).
+            let payload = serde_json::json!({
+                "id": "seek-encode", "name": "seek&encode", "group": "t",
+                "command": "python seek_encode.py --port 8090", "cwd": r"C:\AIdev\seek",
+                "dependsOn": [],
+                "watchdog": { "mode": "always", "restartDelaySec": 3, "backoffMultiplier": 2, "maxDelaySec": 60, "stableAfterSec": 60,
+                              "maxRestarts": 5, "windowSec": 300, "loopDelaySec": 2, "depsTimeoutSec": 180 },
+                "health": { "type": "none", "intervalSec": 10, "timeoutMs": 3000, "startupGraceSec": 15, "failuresBeforeRestart": 3, "restartOnUnhealthy": true }
+            });
+            sup.upsert(serde_json::from_value(payload).unwrap(), true).unwrap();
+            let saved = config::load(&home.join("config").join("services.json")).unwrap();
+            let s = saved.services.iter().find(|s| s.id == "seek-encode").expect("written to services.json");
+            assert_eq!(s.name, "seek&encode");
+            assert_eq!(sup.get("seek-encode").unwrap().cfg().effective_port(), Some(8090));
+            let _ = std::fs::remove_dir_all(home);
+        });
     }
 }
