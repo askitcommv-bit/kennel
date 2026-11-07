@@ -1,12 +1,27 @@
-# Kennel (working name)
+# Kennel
 
-A native Windows app that runs and watches the local dev + hosting stack. It replaces `_dodev.bat`,
-the `start_tunnel.bat` `goto loop` scripts and the `for /l` worker loops. It still runs the same
-commands and `.bat` files, but with no console windows. Output, health and restarts are all in one
-place.
+All your local servers, tunnels and workers in one window, for Windows.
 
-Built in Rust (Tauri 2 + tokio). Two files, kept side by side: `Kennel.exe` (the app, ~12 MB) and
-`kennel-runner.exe` (~0.5 MB, holds the running services). Idles at ~30 MB RAM.
+Local development tends to sprawl: a PHP dev server here, an SSH tunnel there, a queue worker, an AI
+backend, each started by its own script in its own console window, and each one quietly dying when
+you're not looking. Kennel puts them in one place:
+
+- **No console clutter.** It runs the same commands and `.bat` files you already use, hidden, with
+  each service's output kept in the app and in a log file.
+- **Easy monitoring.** See what's up, what crashed and what's stuck at a glance. Health checks
+  (port open or an HTTP request) catch a process that's running but no longer answering.
+- **Automatic restarts.** Always, on failure, or in a loop for workers that do one job and exit, with
+  growing waits and a crash-loop guard that notifies you instead of spinning forever.
+- **Grouped the way you work.** Sort services into categories, and start whole stacks ("Local dev",
+  "Hosting") in one click from the app or the tray.
+- **Front end and back end apart.** Services run in a tiny background runner, so closing or updating
+  the app window never interrupts them.
+
+![Kennel overview](docs/overview.jpg)
+
+Free. More at [askit.fun/kennel](https://askit.fun/kennel/). Built in Rust (Tauri 2 + tokio). Two
+files, kept side by side: `Kennel.exe` (the app, ~13 MB) and `kennel-runner.exe` (~0.5 MB, holds the
+running services). Idles at ~30 MB RAM.
 
 ## Run
 
@@ -32,18 +47,18 @@ cargo build --release
 Output: `target\release\kennel.exe` and `target\release\kennel-runner.exe`. Needs Rust (MSVC toolchain) and WebView2, which ships with Windows 11.
 The UI in `ui\` is embedded at compile time.
 
-## How it replaces the batch files
+## What it replaces
 
-| Before | Kennel |
+| Without Kennel | With Kennel |
 | --- | --- |
-| `wt new-tab` per service | Hidden processes; output per service or combined, also in `logs\<id>.log` |
-| `for /l … timeout 2` worker loops | Watchdog mode **Loop**: re-runs after each exit, counts failed runs |
-| `:loop / goto loop` tunnels | **Always restart** with growing waits (5s → 7.5s → … 60s); never gives up |
-| Nothing notices a hung ComfyUI/llama | HTTP/TCP **health checks**, with startup grace and restart after N failures |
+| A console window (or terminal tab) per service | Hidden processes; output per service or combined, also in `logs\<id>.log` |
+| `for /l … timeout 2` loops around a worker that does one job and exits | Watchdog mode **Loop**: re-runs after each exit, counts failed runs |
+| `:loop / goto loop` scripts that restart a tunnel when it drops | **Always restart** with growing waits (5s → 7.5s → … 60s) |
+| Nothing notices a server that hangs but stays alive | HTTP/TCP **health checks**, with startup grace and restart after N failures |
 | Starting something twice by mistake | Port check before start. A taken port shows as *running outside Kennel* |
-| Remembering start order | **Depends on**: tunnels wait for ComfyUI/llama, workers for their backend |
-| `_dodev.bat` | **Stacks**: Local dev, Host Date2Night, Host objify |
-| Orphaned python/php after a crash | Every service runs in a **Windows Job Object** owned by the runner. Stopping a service takes its whole process tree down, and if the runner itself dies, even when killed from Task Manager, every service goes with it |
+| Remembering what to start first | **Depends on**: a tunnel waits for the backend it exposes, a worker for its API |
+| One startup script per setup | **Stacks**: start "Local dev" or "Hosting" in one click |
+| Orphaned python/php processes after a crash | Every service runs in a **Windows Job Object** owned by the runner. Stopping a service takes its whole process tree down, and if the runner itself dies, even when killed from Task Manager, every service goes with it |
 
 Crash-loop guard: after *N* crashes within the window, the watchdog stops, marks the service
 **failed**, and shows a Windows notification. Fix the cause, then press **Reset**.
