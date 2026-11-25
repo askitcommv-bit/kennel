@@ -31,6 +31,7 @@ const S = {
   nodes: new Map(),
   opts: { time: pref('time', true), wrap: pref('wrap', false), problems: false, filter: '' },
   dirty: false,
+  version: '',            // from Cargo.toml, via the app_version command
 };
 
 const ICON = {
@@ -1633,6 +1634,10 @@ setInterval(() => {
 }, 1000);
 
 async function boot() {
+  if (!S.version) {
+    S.version = await invoke('app_version').catch(() => '');
+    $('#appVersion').textContent = S.version ? `v${S.version}` : '';
+  }
   const ov = await invoke('overview');
   document.title = ov.appName;
   $('#appName').textContent = ov.appName;
@@ -1722,6 +1727,10 @@ async function openSettings() {
       <div class="set-file"><span><b>Config</b><code>${esc(S.configPath)}</code></span><button class="btn" data-set="reveal-config">Open folder</button></div>
       <div class="set-file"><span><b>Logs</b><small>One file per service, rotated at 5 MB.</small></span><button class="btn" data-set="reveal-logs">Open folder</button></div>
     </section>
+    <section class="set-sec">
+      <h3>About</h3>
+      <div class="set-file"><span><b>Kennel ${esc(S.version)}</b><small>Free, with no ads and no tracking.</small></span><button class="btn" data-set="support">Support Kennel</button></div>
+    </section>
     <div class="row-btns"><button class="btn primary" data-set="close">Done</button></div>
   </div>`;
   document.body.appendChild(wrap);
@@ -1740,6 +1749,7 @@ async function openSettings() {
     const key = b.dataset.set;
     const on = b.getAttribute('aria-checked') !== 'true';
     if (key === 'close') return close();
+    if (key === 'support') return openSupportPage();
     if (key === 'reveal-config' || key === 'reveal-logs') return call('reveal', { what: key.slice(7) }).catch(() => {});
     if (key === 'winstart') return call('set_autostart', { on }).then(setAutostart).catch(() => {});
     if (key === 'notify') return call('set_notify', { on }).then((v) => b.setAttribute('aria-checked', String(!!v))).catch(() => {});

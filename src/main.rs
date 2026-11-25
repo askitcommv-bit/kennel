@@ -233,6 +233,12 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
     apply_autostart(&app, on)
 }
 
+/// The version in Cargo.toml, the only place it's set (tauri.conf.json leaves it out and falls back to it).
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
 #[tauri::command]
 fn support_info(support: State<Support>) -> support::Info {
     support.info()
@@ -449,6 +455,7 @@ fn main() {
             move_service,
             get_notify,
             set_notify,
+            app_version,
             support_info,
             dismiss_support_prompt,
             refresh_supporters,
