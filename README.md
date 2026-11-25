@@ -1,5 +1,7 @@
 # Kennel
 
+[![Support Kennel](https://img.shields.io/badge/Support-Kennel-e3829c?logo=githubsponsors&logoColor=white)](https://askit.fun/kennel/support/)
+
 All your local servers, tunnels and workers in one window, for Windows.
 
 Local development tends to sprawl: a PHP dev server here, an SSH tunnel there, a queue worker, an AI
@@ -19,8 +21,9 @@ you're not looking. Kennel puts them in one place:
 
 ![Kennel overview](docs/overview.jpg)
 
-Free. More at [askit.fun/kennel](https://askit.fun/kennel/). Built in Rust (Tauri 2 + tokio). Two
-files, kept side by side: `Kennel.exe` (the app, ~13 MB) and `kennel-runner.exe` (~0.5 MB, holds the
+Free, with no ads and no tracking. If it saves you time, you can
+[support Kennel](https://askit.fun/kennel/support/). More at [askit.fun/kennel](https://askit.fun/kennel/).
+Built in Rust (Tauri 2 + tokio). Two files, kept side by side: `Kennel.exe` (the app, ~13 MB) and `kennel-runner.exe` (~0.5 MB, holds the
 running services). Idles at ~30 MB RAM.
 
 ## Run

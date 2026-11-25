@@ -176,12 +176,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Needs internet. Kennel's own API only answers once askit.fun is deployed, so this reads
-    /// AskIT Speed's, which has the same format. Run with: cargo test --release -- --ignored
+    /// Needs internet. Run with: cargo test --release -- --ignored
     #[test]
     #[ignore]
-    fn reads_a_live_shoutouts_api() {
-        let w = tauri::async_runtime::block_on(fetch("https://askit.fun/api/askitspeed-shoutouts.php")).unwrap();
+    fn reads_the_live_shoutouts_api() {
+        let w = tauri::async_runtime::block_on(fetch(SHOUTOUTS_URL)).unwrap();
         assert!(w.total as usize >= w.shoutouts.len(), "{w:?}");
     }
 }
