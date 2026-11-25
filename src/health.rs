@@ -1,7 +1,6 @@
 use crate::config::{Health, HealthKind};
 use serde::Serialize;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -22,72 +21,21 @@ pub async fn tcp(host: &str, port: u16, limit: Duration) -> Probe {
     let t0 = Instant::now();
     match timeout(limit, TcpStream::connect((host, port))).await {
         Ok(Ok(_)) => result(true, t0, None),
-        Ok(Err(e)) => result(false, t0, Some(short_io(&e))),
+        Ok(Err(e)) => result(false, t0, Some(crate::http::short_io(&e))),
         Err(_) => result(false, t0, Some("timeout".into())),
     }
 }
 
-/// Minimal HTTP/1.0 GET over plain TCP or TLS: enough for local health endpoints.
+/// GET over plain TCP or TLS: enough for local health endpoints. Any status below 500 counts as up.
 pub async fn http(url: &str, limit: Duration) -> Probe {
     let t0 = Instant::now();
-    let (tls, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
-        (Some(r), _) => (false, r),
-        (_, Some(r)) => (true, r),
-        _ => return result(false, t0, Some("URL must start with http:// or https://".into())),
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => match p.parse::<u16>() {
-            Ok(p) => (h, p),
-            Err(_) => return result(false, t0, Some("bad port in URL".into())),
-        },
-        None => (authority, if tls { 443 } else { 80 }),
-    };
-    let fut = async {
-        let tcp = TcpStream::connect((host, port)).await.map_err(|e| short_io(&e))?;
-        if !tls {
-            return status_code(tcp, path, authority).await;
-        }
-        // Local dev servers usually have self-signed certificates; reachability is what we check.
-        let cx = tokio_native_tls::native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        let stream = tokio_native_tls::TlsConnector::from(cx).connect(host, tcp).await.map_err(|e| format!("TLS: {e}"))?;
-        status_code(stream, path, authority).await
-    };
-    match timeout(limit, fut).await {
+    // Local dev servers usually have self-signed certificates; reachability is what we check.
+    match timeout(limit, crate::http::status(url, false)).await {
         Ok(Ok(code)) if code < 500 => result(true, t0, None),
         Ok(Ok(code)) => result(false, t0, Some(format!("HTTP {code}"))),
         Ok(Err(e)) => result(false, t0, Some(e)),
         Err(_) => result(false, t0, Some("timeout".into())),
     }
-}
-
-async fn status_code<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, path: &str, authority: &str) -> Result<u16, String> {
-    let req = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: Kennel\r\nConnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).await.map_err(|e| short_io(&e))?;
-    let mut buf = [0u8; 64];
-    let mut got = 0;
-    while got < buf.len() {
-        let n = s.read(&mut buf[got..]).await.map_err(|e| short_io(&e))?;
-        if n == 0 {
-            break;
-        }
-        got += n;
-        if buf[..got].contains(&b'\n') {
-            break;
-        }
-    }
-    let line = String::from_utf8_lossy(&buf[..got]);
-    line.split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| "no HTTP response".to_string())
 }
 
 pub async fn probe(h: &Health, service_port: Option<u16>) -> Probe {
@@ -104,15 +52,6 @@ pub async fn probe(h: &Health, service_port: Option<u16>) -> Probe {
             (url, _) => http(url, limit).await,
         },
         HealthKind::None => result(true, Instant::now(), None),
-    }
-}
-
-fn short_io(e: &std::io::Error) -> String {
-    match e.kind() {
-        std::io::ErrorKind::ConnectionRefused => "connection refused".into(),
-        std::io::ErrorKind::ConnectionReset => "connection reset".into(),
-        std::io::ErrorKind::TimedOut => "timeout".into(),
-        _ => e.to_string(),
     }
 }
 

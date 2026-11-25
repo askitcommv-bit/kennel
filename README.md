@@ -47,6 +47,20 @@ cargo build --release
 Output: `target\release\kennel.exe` and `target\release\kennel-runner.exe`. Needs Rust (MSVC toolchain) and WebView2, which ships with Windows 11.
 The UI in `ui\` is embedded at compile time.
 
+If the askit.fun admin ever protects Kennel's shout-outs API with a key, set `KENNEL_SHOUTOUTS_API_KEY`
+when building and Kennel sends it as `X-API-Key`. Without it the public API is used.
+
+## Supporting Kennel
+
+Kennel is free, with no ads and no tracking. On first launch a small card at the bottom of the sidebar
+says so and links to [askit.fun/kennel/support](https://askit.fun/kennel/support/). It only asks once:
+however the card is closed, `config\support.json` remembers it. The heart next to the app name opens
+the support link and the supporters' shout-outs any time.
+
+The shout-outs come from `https://askit.fun/api/kennel-shoutouts.php`, fetched only when that panel is
+opened. That is the only request Kennel makes on its own (health checks go only where you point them). The last list is kept in
+`cache\supporters.json`, so it still shows offline; if askit.fun can't be reached, nothing else changes.
+
 ## What it replaces
 
 | Without Kennel | With Kennel |
@@ -85,9 +99,11 @@ node tests/port-detection.test.js
 - `src/runner.rs`: the app's connection to the runner (starts it when needed, reconnects)
 - `src/job.rs`: Job Object wrapper (the only `unsafe` besides the system-stats FFI)
 - `src/health.rs`: TCP / HTTP / HTTPS probes (HTTPS uses Windows' own TLS and accepts self-signed local certificates)
+- `src/http.rs`: the small HTTP/1.0 client behind health checks and the supporters wall
+- `src/support.rs`: the one-time support card's state and the supporters wall (fetch, cache)
 - `src/main.rs`: window, tray, IPC commands
 - `src/demo.rs`: `Kennel.exe --demo flaky|worker|hang`, fake services for the Demo stack
-- `ui/`: the interface (plain HTML/CSS/JS)
+- `ui/`: the interface (plain HTML/CSS/JS; `support.js` is the support card and panel)
 - `legacy-node/`: the first Node prototype, kept for reference. Safe to delete.
 
 ## Managing things in the app

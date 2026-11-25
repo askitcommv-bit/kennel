@@ -505,3 +505,46 @@ h1 { margin: 0; font: 600 var(--fs-xl)/1.25 var(--display); letter-spacing: -.1p
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* ---- support Kennel ------------------------------------------------------- */
+/* Quiet by default: the heart only takes colour on hover and in the support panel. */
+
+:root { --heart: #e3829c; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --heart: #c2456a; } }
+
+.brand .heart-btn { margin-right: -8px; }
+.heart-btn:hover { color: var(--heart); }
+.heart { display: inline-grid; place-items: center; color: var(--heart); }
+.heart svg { width: 1em; height: 1em; fill: currentColor; }
+
+.support-card {
+  position: relative; margin: 0 8px 10px; padding: 12px 12px 10px; border-radius: var(--r);
+  background: var(--raised); border: 1px solid var(--line); animation: rise .2s ease-out;
+}
+.support-card h3 { display: flex; align-items: center; gap: 6px; margin: 0 24px 4px 0; font-size: var(--fs-m); font-weight: 600; }
+.support-card p { margin: 0 0 6px; font-size: var(--fs-s); color: var(--text-2); }
+.support-card p.quiet { color: var(--text-3); }
+.support-card .row-btns { display: flex; gap: 6px; margin-top: 8px; }
+.support-card .btn { padding-left: 10px; padding-right: 10px; }
+.support-card .mini-x { position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; }
+.support-card .mini-x svg { width: 12px; height: 12px; }
+
+.dialog.support-dlg { width: min(520px, calc(100vw - 32px)); max-height: 86vh; display: flex; flex-direction: column; }
+.support-dlg h2 { display: flex; align-items: center; gap: 8px; }
+.sup-cta { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.sup-cta .link { border: 0; background: none; padding: 0; color: var(--text-3); font-size: var(--fs-s); text-decoration: underline; text-underline-offset: 2px; }
+.sup-cta .link:hover { color: var(--text); }
+.support-dlg .set-sec { display: flex; flex-direction: column; min-height: 0; }
+.so-count { font-weight: 400; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.so-wall { min-height: 64px; max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.so-list { list-style: none; margin: 0; padding: 0; }
+.shoutout { padding: 9px 12px; border-top: 1px solid var(--line-soft); }
+.shoutout:first-child { border-top: 0; }
+.so-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.so-head b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.so-badge { flex: none; padding: 0 6px; border-radius: 99px; font-size: 11px; line-height: 17px; color: var(--text-2); border: 1px solid var(--line); }
+.so-badge.monthly { color: var(--heart); border-color: color-mix(in srgb, var(--heart) 45%, transparent); }
+.so-meta { margin-left: auto; flex: none; font-size: var(--fs-s); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.shoutout p { margin: 3px 0 0; font-size: var(--fs-s); color: var(--text-2); user-select: text; overflow-wrap: anywhere; }
+.so-wall .so-empty { margin: 0; padding: 20px 12px; text-align: center; color: var(--text-3); }
+.so-wall .so-stale { margin: 0; padding: 6px 12px 8px; font-size: var(--fs-s); color: var(--text-3); border-top: 1px solid var(--line-soft); }

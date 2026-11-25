@@ -264,9 +264,10 @@ pub fn load(path: &Path) -> Result<Config, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn save(path: &Path, cfg: &Config) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    // Write-then-rename so a crash mid-save never leaves a truncated config.
+/// Writes any of Kennel's JSON files (services.json, support.json, caches).
+pub fn save<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    // Write-then-rename so a crash mid-save never leaves a truncated file.
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())

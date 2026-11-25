@@ -3,11 +3,13 @@
 mod config;
 mod demo;
 mod health;
+mod http;
 #[cfg_attr(not(test), allow(dead_code))]
 mod host;
 mod job;
 mod runner;
 mod supervisor;
+mod support;
 mod system;
 
 use config::{Paths, ServiceCfg};
@@ -16,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use supervisor::{lock, LogLine, Msg, Overview, Supervisor, UiEvent, CREATE_NO_WINDOW};
+use support::{Support, Wall};
 use system::{Sampler, SystemStats};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -231,6 +234,21 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn support_info(support: State<Support>) -> support::Info {
+    support.info()
+}
+
+#[tauri::command]
+fn dismiss_support_prompt(support: State<Support>) -> Result<(), String> {
+    support.dismiss_prompt()
+}
+
+#[tauri::command]
+async fn refresh_supporters(support: State<'_, Support>) -> Result<Wall, String> {
+    support.refresh().await
+}
+
+#[tauri::command]
 fn quit(app: AppHandle) -> Result<(), String> {
     // The runner keeps the services going; reopening Kennel picks them up again.
     app.exit(0);
@@ -370,6 +388,7 @@ fn main() {
             app.manage(sup.clone());
             app.manage(Stats(Mutex::new(SystemStats::default())));
             app.manage(Home(paths.home.clone()));
+            app.manage(Support::new(&paths.home));
 
             spawn(forward(app.handle().clone(), sup.clone(), rx));
 
@@ -430,6 +449,9 @@ fn main() {
             move_service,
             get_notify,
             set_notify,
+            support_info,
+            dismiss_support_prompt,
+            refresh_supporters,
             quit
         ])
         .run(tauri::generate_context!())
