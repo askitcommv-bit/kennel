@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kennel</title>
   <link rel="stylesheet" href="style.css">
+  <!-- The saved sidebar width, applied before the first paint so the layout never jumps. -->
+  <script>try { const w = localStorage.getItem('kennel.sideWidth'); if (w) document.documentElement.style.setProperty('--side-w', w + 'px'); } catch { /* storage off */ }</script>
 </head>
 <body>
   <div class="app">
@@ -58,13 +60,22 @@
       </div>
 
       <footer class="sys" id="sys"></footer>
+      <div class="side-resize" id="sideResize" role="separator" aria-orientation="vertical" aria-label="Sidebar width" tabindex="0"
+        data-tip="Drag to resize|Double-click for the default width. Arrow keys work too."></div>
     </aside>
 
     <main class="main" id="main" tabindex="-1"></main>
+    <footer class="statusbar">
+      <button class="sb-link" id="sbUpdates">Updates</button>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <button class="sb-link" id="sbAskit" data-tip="askit.fun|Kennel is made by askit.fun. Opens the site in your browser.">by askit.fun</button>
+    </footer>
   </div>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
   <script src="app.js"></script>
   <script src="support.js"></script>
+  <script src="update.js"></script>
+  <script src="resize.js"></script>
 </body>
 </html>

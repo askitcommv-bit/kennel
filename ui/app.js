@@ -31,7 +31,8 @@ const S = {
   nodes: new Map(),
   opts: { time: pref('time', true), wrap: pref('wrap', false), problems: false, filter: '' },
   dirty: false,
-  version: '',            // from Cargo.toml, via the app_version command
+  version: '',            // from Cargo.toml, via the build_info command
+  build: null,            // { version, build, commit, title }
 };
 
 const ICON = {
@@ -945,6 +946,27 @@ function collectForm(form) {
 // ---- dialog ----------------------------------------------------------------------
 // ask({ title, body, ok, danger, input, validate }) → true | entered text | null (cancelled)
 
+/** "Kennel v0.4.0 · build 12 · 1a2b3c4", the full build label About shows. */
+function buildLabel() {
+  const b = S.build;
+  return b ? `Kennel v${b.version} · build ${b.build} · ${b.commit}` : 'Kennel';
+}
+
+function openAskit() { call('open_url', { url: 'https://askit.fun' }).catch(() => {}); }
+$('#sbAskit').addEventListener('click', openAskit);
+
+/** Runs `fn` once no dialog is open, so windows that open by themselves (the first-launch
+ *  welcome, an update) never stack on each other or on something you're in the middle of. */
+function whenNoDialog(fn) {
+  if (!$('.backdrop')) return fn();
+  const mo = new MutationObserver(() => {
+    if ($('.backdrop')) return;
+    mo.disconnect();
+    fn();
+  });
+  mo.observe(document.body, { childList: true });
+}
+
 function ask({ title, body = '', ok = 'OK', danger = false, input = null, validate = null, html = '', collect = null }) {
   return new Promise((resolve) => {
     hideTip();
@@ -1634,12 +1656,13 @@ setInterval(() => {
 }, 1000);
 
 async function boot() {
-  if (!S.version) {
-    S.version = await invoke('app_version').catch(() => '');
+  if (!S.build) {
+    S.build = await invoke('build_info').catch(() => null);
+    S.version = S.build?.version || '';
     $('#appVersion').textContent = S.version ? `v${S.version}` : '';
   }
   const ov = await invoke('overview');
-  document.title = ov.appName;
+  document.title = S.build?.title || ov.appName;
   $('#appName').textContent = ov.appName;
   S.groups = ov.groups;
   S.profiles = ov.profiles;
@@ -1708,9 +1731,10 @@ async function openSettings() {
   closeCtx();
   hideTip();
   if ($('.settings-dlg')) return;
-  const [winStart, notify] = await Promise.all([
+  const [winStart, notify, upd] = await Promise.all([
     invoke('get_autostart').catch(() => false),
     invoke('get_notify').catch(() => true),
+    invoke('update_status').catch(() => null),
   ]);
   const prevFocus = document.activeElement;
   const wrap = document.createElement('div');
@@ -1729,7 +1753,9 @@ async function openSettings() {
     </section>
     <section class="set-sec">
       <h3>About</h3>
-      <div class="set-file"><span><b>Kennel ${esc(S.version)}</b><small>Free, with no ads and no tracking.</small></span><button class="btn" data-set="support">Support Kennel</button></div>
+      <div class="set-file"><span><b>${esc(buildLabel())}</b><small>Free, with no ads and no tracking. By <button class="link" data-set="askit">askit.fun</button>.</small></span><button class="btn" data-set="support">Support Kennel</button></div>
+      <div class="set-file"><span><b>Updates</b><small>${esc(upd?.available ? `Kennel ${upd.available.version} is available.` : 'Kennel asks before installing anything.')}</small></span><button class="btn" data-set="updates">Check now</button></div>
+      ${switchRow('autoupdate', upd?.autoCheck ?? true, 'Look for updates', 'Checks Kennel’s GitHub releases once a day. Nothing is installed unless you say so.')}
     </section>
     <div class="row-btns"><button class="btn primary" data-set="close">Done</button></div>
   </div>`;
@@ -1750,6 +1776,10 @@ async function openSettings() {
     const on = b.getAttribute('aria-checked') !== 'true';
     if (key === 'close') return close();
     if (key === 'support') return openSupportPage();
+    if (key === 'askit') return openAskit();
+    // The updater window takes over from Settings rather than stacking on it.
+    if (key === 'updates') { close(); return openUpdater({ checkNow: true }); }
+    if (key === 'autoupdate') return call('set_update_auto_check', { on }).then((v) => b.setAttribute('aria-checked', String(!!v))).catch(() => {});
     if (key === 'reveal-config' || key === 'reveal-logs') return call('reveal', { what: key.slice(7) }).catch(() => {});
     if (key === 'winstart') return call('set_autostart', { on }).then(setAutostart).catch(() => {});
     if (key === 'notify') return call('set_notify', { on }).then((v) => b.setAttribute('aria-checked', String(!!v))).catch(() => {});

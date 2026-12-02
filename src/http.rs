@@ -91,10 +91,66 @@ pub async fn get(url: &str, headers: &[(&str, &str)], verify_tls: bool, max_byte
     let u = parse(url)?;
     let mut s = connect(&u, verify_tls).await?;
     send(&mut s, &u, headers).await?;
+    let r = read_response(&mut s, max_bytes, &mut |_, _| {}).await?;
+    Ok((r.code, r.body))
+}
+
+/// A GET for downloads, such as GitHub release files, which redirect to a storage host.
+/// Follows up to five redirects, never from https to http, and always checks certificates.
+/// `progress` gets (body bytes so far, Content-Length if the server sent one) for the final answer.
+/// A connection that sends nothing for `IDLE` fails; callers needn't bound the whole download.
+pub async fn download(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    mut progress: impl FnMut(usize, Option<usize>) + Send,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut url = url.to_string();
+    for _ in 0..=5 {
+        let u = parse(&url)?;
+        let mut s = connect(&u, true).await?;
+        send(&mut s, &u, headers).await?;
+        let r = read_response(&mut s, max_bytes, &mut progress).await?;
+        if !matches!(r.code, 301 | 302 | 303 | 307 | 308) {
+            return Ok((r.code, r.body));
+        }
+        let next = redirect_target(&u, header(&r.head, "location").ok_or("redirect without a Location")?)?;
+        if u.tls && !next.starts_with("https://") {
+            return Err("refused a redirect from https to http".into());
+        }
+        url = next;
+    }
+    Err("too many redirects".into())
+}
+
+fn redirect_target(from: &Url<'_>, location: &str) -> Result<String, String> {
+    if location.starts_with("https://") || location.starts_with("http://") {
+        Ok(location.to_string())
+    } else if location.starts_with('/') {
+        Ok(format!("{}://{}{location}", if from.tls { "https" } else { "http" }, from.authority))
+    } else {
+        Err(format!("unsupported redirect: {location}"))
+    }
+}
+
+/// How long a read may wait for the next bytes.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct Response {
+    code: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+/// Reads to the end of the response. Progress is only reported for a 200 answer, so redirects
+/// and errors don't flash through a progress bar.
+async fn read_response(s: &mut Box<dyn Io>, max_bytes: usize, progress: &mut (dyn FnMut(usize, Option<usize>) + Send)) -> Result<Response, String> {
     let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 16 * 1024];
+    // Once the header block is in: where the body starts, and its announced length.
+    let mut body_at: Option<(usize, bool, Option<usize>)> = None;
     loop {
-        let n = s.read(&mut chunk).await.map_err(|e| short_io(&e))?;
+        let n = tokio::time::timeout(IDLE, s.read(&mut chunk)).await.map_err(|_| "timeout".to_string())?.map_err(|e| short_io(&e))?;
         if n == 0 {
             break;
         }
@@ -102,19 +158,33 @@ pub async fn get(url: &str, headers: &[(&str, &str)], verify_tls: bool, max_byte
         if raw.len() > max_bytes {
             return Err("response too large".into());
         }
+        if body_at.is_none() {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]);
+                let len = header(&head, "content-length").and_then(|v| v.parse().ok());
+                body_at = Some((end + 4, status_of(head.as_bytes()) == Ok(200), len));
+            }
+        }
+        if let Some((start, true, len)) = body_at {
+            progress(raw.len() - start, len);
+        }
     }
     split_response(&raw)
 }
 
-fn split_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+/// The value of the first header called `name` (any case) in a raw header block.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()))
+}
+
+fn split_response(raw: &[u8]) -> Result<Response, String> {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("incomplete HTTP response")?;
-    let head = &raw[..end];
+    let head = String::from_utf8_lossy(&raw[..end]).into_owned();
     let body = &raw[end + 4..];
-    let code = status_of(head)?;
-    let chunked = String::from_utf8_lossy(head)
-        .lines()
-        .any(|l| l.split_once(':').is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")));
-    Ok((code, if chunked { dechunk(body)? } else { body.to_vec() }))
+    let code = status_of(head.as_bytes())?;
+    let chunked = header(&head, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = if chunked { dechunk(body)? } else { body.to_vec() };
+    Ok(Response { code, head, body })
 }
 
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
@@ -161,13 +231,22 @@ mod tests {
 
     #[test]
     fn splits_plain_and_chunked_responses() {
-        let (code, body) = split_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
-        assert_eq!((code, body.as_slice()), (200, b"{}".as_slice()));
+        let r = split_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!((r.code, r.body.as_slice()), (200, b"{}".as_slice()));
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;x=y\r\n:1}\r\n0\r\n\r\n";
-        let (_, body) = split_response(raw).unwrap();
-        assert_eq!(body, b"{\"a\":1}");
-        let (code, _) = split_response(b"HTTP/1.0 404 Not Found\r\n\r\n").unwrap();
-        assert_eq!(code, 404);
+        assert_eq!(split_response(raw).unwrap().body, b"{\"a\":1}");
+        assert_eq!(split_response(b"HTTP/1.0 404 Not Found\r\n\r\n").unwrap().code, 404);
         assert!(split_response(b"garbage").is_err());
+    }
+
+    #[test]
+    fn reads_headers_and_redirects() {
+        let r = split_response(b"HTTP/1.1 302 Found\r\nlocation: https://objects.example.com/f.zip?sig=1\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!(header(&r.head, "Location"), Some("https://objects.example.com/f.zip?sig=1"));
+        assert_eq!(header(&r.head, "x-missing"), None);
+        let from = parse("https://github.com/a/b/releases/download/v1/f.zip").unwrap();
+        assert_eq!(redirect_target(&from, "/other/path").unwrap(), "https://github.com/other/path");
+        assert_eq!(redirect_target(&from, "https://cdn.example.com/x").unwrap(), "https://cdn.example.com/x");
+        assert!(redirect_target(&from, "relative/path").is_err());
     }
 }

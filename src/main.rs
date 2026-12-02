@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod build_info;
 mod config;
 mod demo;
 mod health;
@@ -11,6 +12,8 @@ mod runner;
 mod supervisor;
 mod support;
 mod system;
+mod unzip;
+mod update;
 
 use config::{Paths, ServiceCfg};
 use std::os::windows::process::CommandExt;
@@ -20,6 +23,7 @@ use std::time::Duration;
 use supervisor::{lock, LogLine, Msg, Overview, Supervisor, UiEvent, CREATE_NO_WINDOW};
 use support::{Support, Wall};
 use system::{Sampler, SystemStats};
+use update::{Release, Updater};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
@@ -233,10 +237,10 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
     apply_autostart(&app, on)
 }
 
-/// The version in Cargo.toml, the only place it's set (tauri.conf.json leaves it out and falls back to it).
+/// The version (set only in Cargo.toml; tauri.conf.json falls back to it), build number and commit.
 #[tauri::command]
-fn app_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+fn build_info() -> build_info::BuildInfo {
+    build_info::info()
 }
 
 #[tauri::command]
@@ -252,6 +256,50 @@ fn dismiss_support_prompt(support: State<Support>) -> Result<(), String> {
 #[tauri::command]
 async fn refresh_supporters(support: State<'_, Support>) -> Result<Wall, String> {
     support.refresh().await
+}
+
+#[tauri::command]
+fn update_status(updater: State<Arc<Updater>>) -> update::Status {
+    updater.status()
+}
+
+#[tauri::command]
+async fn check_update(updater: State<'_, Arc<Updater>>) -> Result<Option<Release>, String> {
+    updater.check().await
+}
+
+#[tauri::command]
+fn set_update_auto_check(updater: State<Arc<Updater>>, on: bool) -> Result<bool, String> {
+    updater.set_auto_check(on)
+}
+
+/// Only ever called from the update window, after you chose to update. Reports progress as
+/// `update-progress` events, then restarts into the new Kennel; services keep running.
+#[tauri::command]
+async fn install_update(app: AppHandle, updater: State<'_, Arc<Updater>>) -> Result<(), String> {
+    let events = app.clone();
+    let exe = updater.install(move |p| { let _ = events.emit("update-progress", p); }).await?;
+    update::start_new(&exe)?;
+    app.exit(0);
+    Ok(())
+}
+
+/// Looks for an update a little after start (startup work comes first), then once a day.
+/// Debug builds don't look by themselves, so a dev build never offers to replace itself.
+async fn update_checks(app: AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    loop {
+        let updater = app.state::<Arc<Updater>>().inner().clone();
+        if updater.auto_check() {
+            if let Ok(Some(release)) = updater.check().await {
+                let _ = app.emit("update-available", release);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    }
 }
 
 #[tauri::command]
@@ -381,13 +429,15 @@ fn main() {
         return;
     }
 
+    // After an update: wait for the previous Kennel to quit before single-instance looks for it.
+    let updated = update::wait_for_previous(&args);
     static HID_ONCE: AtomicBool = AtomicBool::new(false);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![HIDDEN_ARG])))
-        .setup(|app| {
+        .setup(move |app| {
             let paths = Paths::resolve()?;
             let (tx, rx) = mpsc::unbounded_channel();
             let sup = Supervisor::new(&paths, tx)?;
@@ -395,6 +445,10 @@ fn main() {
             app.manage(Stats(Mutex::new(SystemStats::default())));
             app.manage(Home(paths.home.clone()));
             app.manage(Support::new(&paths.home));
+            app.manage(Arc::new(Updater::new(&paths.home)));
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_title(&build_info::window_title());
+            }
 
             spawn(forward(app.handle().clone(), sup.clone(), rx));
 
@@ -408,6 +462,17 @@ fn main() {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             });
+
+            spawn(update_checks(app.handle().clone()));
+            spawn(async {
+                // The previous version may take a moment to let go of its file.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let _ = tokio::task::spawn_blocking(update::clean_leftovers).await;
+            });
+            if updated {
+                let body = format!("You're on Kennel {}. Your services kept running.", env!("CARGO_PKG_VERSION"));
+                let _ = app.notification().builder().title("Kennel is up to date").body(&body).show();
+            }
 
             build_tray(app, &sup)?;
             sup.autostart();
@@ -455,10 +520,14 @@ fn main() {
             move_service,
             get_notify,
             set_notify,
-            app_version,
+            build_info,
             support_info,
             dismiss_support_prompt,
             refresh_supporters,
+            update_status,
+            check_update,
+            set_update_auto_check,
+            install_update,
             quit
         ])
         .run(tauri::generate_context!())

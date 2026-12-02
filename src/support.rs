@@ -1,7 +1,7 @@
 //! Kennel is free, with no ads and no tracking. This is the "support Kennel" side: the one-time
-//! welcome card (shown until it's dismissed once) and the supporters wall from askit.fun.
+//! welcome window on first launch (shown until it's closed once) and the supporters wall from askit.fun.
 //!
-//! The only network request is the supporters wall, made when the support panel is opened.
+//! Its only network request is the supporters wall, made when the support window opens.
 //! Its last good answer is cached, so the panel still shows supporters offline, and any failure
 //! (offline, page not live yet, a server error) leaves the cache as it was.
 
@@ -84,7 +84,7 @@ impl Support {
         Info { url: SUPPORT_URL, show_prompt: !crate::supervisor::lock(&self.state).prompt_seen, wall: self.cached() }
     }
 
-    /// However the welcome card was closed, it doesn't come back.
+    /// However the welcome window was closed, it doesn't open by itself again.
     pub fn dismiss_prompt(&self) -> Result<(), String> {
         let mut state = crate::supervisor::lock(&self.state);
         if state.prompt_seen {
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn welcome_card_is_shown_until_dismissed_once() {
+    fn welcome_window_is_shown_until_closed_once() {
         let home = std::env::temp_dir().join(format!("kennel-support-test-{}", std::process::id()));
         std::fs::create_dir_all(home.join("config")).unwrap();
         let s = Support::new(&home);

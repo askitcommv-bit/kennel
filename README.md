@@ -38,6 +38,7 @@ bundled default and writes logs next to it in `logs\`.
   nothing restarts a service that crashes. To stop everything, use *Stop all services* before quitting.
   The runner exits by itself 30 s after nothing is running and Kennel is closed.
 - Launching it again just focuses the existing window.
+- **Drag the sidebar's right edge** to make room for long service names. Double-click it for the default width.
 - **Portable mode:** put a `config\services.json` next to the exe, and Kennel uses that folder instead.
   `KENNEL_HOME` overrides both.
 
@@ -48,21 +49,43 @@ cargo build --release
 ```
 
 Output: `target\release\kennel.exe` and `target\release\kennel-runner.exe`. Needs Rust (MSVC toolchain) and WebView2, which ships with Windows 11.
-The UI in `ui\` is embedded at compile time.
+The UI in `ui\` is embedded at compile time. About shows the version, a build number (the commit count)
+and the commit, so every build can be told apart. To pack a release, see [Updates](#updates).
 
 If the askit.fun admin ever protects Kennel's shout-outs API with a key, set `KENNEL_SHOUTOUTS_API_KEY`
 when building and Kennel sends it as `X-API-Key`. Without it the public API is used.
 
+## Updates
+
+Kennel looks for a newer release on [GitHub](https://github.com/askitcommv-bit/kennel/releases)
+20 seconds after it starts, then once a day. When there is one it asks first, showing what's new, and
+nothing is downloaded unless you choose **Update now**. After *Later*, the status bar's **Updates** link
+reads **Update vX.Y.Z** until you do. That link opens the updater any time, to check by hand; Settings
+has a switch to stop looking (`config\update.json`).
+
+Updating downloads the release zip, checks it against GitHub's SHA-256, replaces `Kennel.exe` in place
+and restarts Kennel. **Your services keep running.** Windows won't overwrite a running program but will
+rename one, so the old file moves aside (`Kennel.exe.<time>.old`, removed on a later start).
+`kennel-runner.exe` is only replaced when a release changes it: the running runner carries on from its
+renamed file, and the new one takes over the next time a runner starts. If Kennel's folder isn't
+writable (for example under Program Files), it says so and points to the download.
+
+Publishing a release: bump the version in `Cargo.toml`, commit, then run
+`scripts\package.ps1`. It builds and writes `dist\Kennel-vX.Y.Z-windows-x64.zip` (`Kennel.exe` and
+`kennel-runner.exe` inside) with its `.sha256`; earlier versions stay in `dist`. Attach the zip to a
+GitHub release tagged `vX.Y.Z`. Debug builds never look for updates on their own.
+
 ## Supporting Kennel
 
-Kennel is free, with no ads and no tracking. On first launch a small card at the bottom of the sidebar
-says so and links to [askit.fun/kennel/support](https://askit.fun/kennel/support/). It only asks once:
-however the card is closed, `config\support.json` remembers it. The heart next to the app name opens
-the support link and the supporters' shout-outs any time.
+Kennel is free, with no ads and no tracking. On first launch a welcome window says so, links to
+[askit.fun/kennel/support](https://askit.fun/kennel/support/) and shows the supporters' shout-outs.
+It only opens by itself once: however it's closed, `config\support.json` remembers it. The heart next
+to the app name brings it back any time.
 
-The shout-outs come from `https://askit.fun/api/kennel-shoutouts.php`, fetched only when that panel is
-opened. That is the only request Kennel makes on its own (health checks go only where you point them). The last list is kept in
-`cache\supporters.json`, so it still shows offline; if askit.fun can't be reached, nothing else changes.
+The shout-outs come from `https://askit.fun/api/kennel-shoutouts.php`, fetched only when that window
+opens. Besides the update check, that is the only request Kennel makes on its own (health checks go
+only where you point them). The last list is kept in `cache\supporters.json`, so it still shows
+offline; if askit.fun can't be reached, nothing else changes.
 
 ## What it replaces
 
@@ -100,13 +123,15 @@ node tests/port-detection.test.js
 - `src/supervisor.rs`: one tokio actor per service (spawn, watchdog, backoff, health, logs)
 - `src/host.rs`: the runner (`kennel-runner.exe`, entry point in `src/bin/`). Deliberately small: start, pass output on, report exits, kill. Everything else lives in the app, so it rarely needs an update
 - `src/runner.rs`: the app's connection to the runner (starts it when needed, reconnects)
-- `src/job.rs`: Job Object wrapper (the only `unsafe` besides the system-stats FFI)
+- `src/job.rs`: Job Object wrapper (the only `unsafe` besides the system-stats FFI and the updater's wait for the old process)
 - `src/health.rs`: TCP / HTTP / HTTPS probes (HTTPS uses Windows' own TLS and accepts self-signed local certificates)
-- `src/http.rs`: the small HTTP/1.0 client behind health checks and the supporters wall
-- `src/support.rs`: the one-time support card's state and the supporters wall (fetch, cache)
+- `src/http.rs`: the small HTTP/1.0 client behind health checks, the supporters wall and update downloads
+- `src/support.rs`: the first-launch welcome window's state and the supporters wall (fetch, cache)
+- `src/update.rs`: update checks against GitHub Releases: download, verify, swap in place, restart
+- `src/unzip.rs`: just enough ZIP reading to unpack a release
 - `src/main.rs`: window, tray, IPC commands
 - `src/demo.rs`: `Kennel.exe --demo flaky|worker|hang`, fake services for the Demo stack
-- `ui/`: the interface (plain HTML/CSS/JS; `support.js` is the support card and panel)
+- `ui/`: the interface (plain HTML/CSS/JS; `support.js` is the support window, `update.js` the update window, `resize.js` the sidebar's drag handle)
 - `legacy-node/`: the first Node prototype, kept for reference. Safe to delete.
 
 ## Managing things in the app

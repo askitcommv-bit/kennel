@@ -1,9 +1,10 @@
 'use strict';
 
 // ---- support Kennel ---------------------------------------------------------------
-// A one-time welcome card, and the heart button's panel: the support link plus the
-// supporters' shout-outs. Uses app.js's helpers. Everything here fails quietly:
-// Kennel works the same offline or if askit.fun can't be reached.
+// The support window: the support link plus the supporters' shout-outs. It opens by
+// itself once, on first launch (as in the AskIT Android apps), and from the heart button
+// any time after. Uses app.js's helpers. Everything here fails quietly: Kennel works the
+// same offline or if askit.fun can't be reached.
 
 const SUPPORT = { url: 'https://askit.fun/kennel/support/', wall: null, live: false };
 
@@ -17,41 +18,8 @@ async function initSupport() {
   if (!info) return;
   SUPPORT.url = info.url;
   SUPPORT.wall = info.wall;
-  if (info.showPrompt) showWelcomeCard();
-}
-
-// ---- first launch: a card at the bottom of the sidebar, shown once ------------------
-
-function showWelcomeCard() {
-  if ($('#supportCard')) return;
-  const card = document.createElement('section');
-  card.id = 'supportCard';
-  card.className = 'support-card';
-  card.setAttribute('aria-labelledby', 'supportCardTitle');
-  card.innerHTML = `
-    <button class="icon-btn mini-x" data-sup="close" aria-label="Close" data-tip="Close">
-      <svg class="ico-line" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
-    </button>
-    <h3 id="supportCardTitle"><span class="heart" aria-hidden="true">${HEART}</span>Kennel is free</h3>
-    <p>No ads, no tracking, nothing to pay. If it saves you time, you can support its development.</p>
-    <p class="quiet">Kennel only asks this once. The heart at the top shows supporters’ shout-outs any time.</p>
-    <div class="row-btns">
-      <button class="btn primary" data-sup="support">Support Kennel</button>
-      <button class="btn quiet" data-sup="close">Not now</button>
-    </div>`;
-  $('#sys').before(card);
-  // However it's closed, it never comes back.
-  const dismiss = () => {
-    hideTip();
-    card.remove();
-    invoke('dismiss_support_prompt').catch(() => {});
-  };
-  card.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-sup]');
-    if (!b) return;
-    if (b.dataset.sup === 'support') openSupportPage();
-    dismiss();
-  });
+  // However the first-launch window is closed, it doesn't open by itself again.
+  if (info.showPrompt) whenNoDialog(() => openSupportPanel({ welcome: true }));
 }
 
 // ---- the heart button's panel ------------------------------------------------------
@@ -90,16 +58,19 @@ function renderWall(el, loading) {
   el.innerHTML = `<ul class="so-list">${list.map(shoutoutRow).join('')}</ul>${loading ? '' : stale}`;
 }
 
-function openSupportPanel() {
+/** `welcome`: the one-time window after install, worded as a hello rather than an ask. */
+function openSupportPanel({ welcome = false } = {}) {
   closeCtx();
   hideTip();
   if ($('.support-dlg')) return;
+  if (welcome) invoke('dismiss_support_prompt').catch(() => {});
   const prevFocus = document.activeElement;
   const wrap = document.createElement('div');
   wrap.className = 'backdrop';
   wrap.innerHTML = `<div class="dialog support-dlg" role="dialog" aria-modal="true" aria-labelledby="supTitle">
-    <h2 id="supTitle"><span class="heart" aria-hidden="true">${HEART}</span>Support Kennel</h2>
+    <h2 id="supTitle"><span class="heart" aria-hidden="true">${HEART}</span>${welcome ? 'Welcome to Kennel' : 'Support Kennel'}</h2>
     <p>Kennel is free, with no ads and no tracking. Support from the people who use it keeps it that way and pays for the time that goes into it.</p>
+    ${welcome ? '<p class="quiet">Kennel only asks this once. The heart next to its name brings this back any time.</p>' : ''}
     <div class="sup-cta">
       <button class="btn primary" data-sup="support">Support Kennel</button>
       <button class="link" data-sup="support">${esc(supportHost())}</button>
@@ -108,7 +79,10 @@ function openSupportPanel() {
       <h3>Supporters’ shout-outs <span id="soCount" class="so-count"></span></h3>
       <div id="soWall" class="so-wall" aria-live="polite"></div>
     </section>
-    <div class="row-btns"><button class="btn" data-sup="close">Close</button></div>
+    <div class="row-btns">
+      <span class="sup-build">${esc(buildLabel())} — by <button class="link" data-sup="askit">askit.fun</button></span>
+      <button class="btn" data-sup="close">${welcome ? 'Not now' : 'Close'}</button>
+    </div>
   </div>`;
   document.body.appendChild(wrap);
   const wall = $('#soWall', wrap);
@@ -131,15 +105,12 @@ function openSupportPanel() {
     if (!b) return;
     e.stopPropagation();
     if (b.dataset.sup === 'support') openSupportPage();
+    else if (b.dataset.sup === 'askit') openAskit();
     else close();
   });
   $('[data-sup="support"]', wrap).focus();
 }
 
 $('#supportBtn').innerHTML = HEART;
-$('#supportBtn').addEventListener('click', () => {
-  // Opening the panel is the same as answering the welcome card.
-  if ($('#supportCard')) { $('#supportCard').remove(); invoke('dismiss_support_prompt').catch(() => {}); }
-  openSupportPanel();
-});
+$('#supportBtn').addEventListener('click', () => openSupportPanel());
 initSupport();
