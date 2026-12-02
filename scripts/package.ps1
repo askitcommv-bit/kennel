@@ -25,7 +25,36 @@ $stage = Join-Path $env:TEMP "kennel-package-$version"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage, $dist | Out-Null
 Copy-Item "$out\release\kennel.exe" (Join-Path $stage 'Kennel.exe')
-Copy-Item "$out\release\kennel-runner.exe" (Join-Path $stage 'kennel-runner.exe')
+
+# kennel-runner.exe: if its code hasn't changed since the previous release, ship that release's
+# runner byte for byte. A rebuild differs in its timestamps alone, and a different file would make
+# the updater swap the runner for nothing (and manual updaters wonder whether to replace it).
+$runnerSources = 'src/bin/kennel-runner.rs', 'src/host.rs', 'src/job.rs'
+$previous = Get-ChildItem $dist -Filter 'Kennel-v*-windows-x64.zip' |
+    ForEach-Object { if ($_.Name -match '^Kennel-v(\d+\.\d+\.\d+)-') { [pscustomobject]@{ Zip = $_.FullName; Version = [version]$Matches[1] } } } |
+    Where-Object { $_.Version -lt [version]$version } | Sort-Object Version | Select-Object -Last 1
+$reused = $false
+if ($previous) {
+    git rev-parse -q --verify "refs/tags/v$($previous.Version)" | Out-Null
+    $tagged = $LASTEXITCODE -eq 0
+    if ($tagged) { git diff --quiet "v$($previous.Version)" HEAD -- $runnerSources }
+    if ($tagged -and $LASTEXITCODE -eq 0) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $old = [IO.Compression.ZipFile]::OpenRead($previous.Zip)
+        try {
+            $entry = $old.Entries | Where-Object { $_.Name -eq 'kennel-runner.exe' } | Select-Object -First 1
+            if ($entry) {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $stage 'kennel-runner.exe'))
+                $reused = $true
+                Write-Host "kennel-runner.exe unchanged since v$($previous.Version): reusing that build."
+            }
+        } finally { $old.Dispose() }
+    }
+}
+if (-not $reused) {
+    Copy-Item "$out\release\kennel-runner.exe" (Join-Path $stage 'kennel-runner.exe')
+    Write-Host 'kennel-runner.exe: new build.'
+}
 
 $zip = Join-Path $dist "$name.zip"
 Remove-Item -Force $zip -ErrorAction SilentlyContinue
