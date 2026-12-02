@@ -14,7 +14,9 @@ Set-Location $root
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (git status --porcelain --untracked-files=no) { Write-Warning 'Uncommitted changes: the build label will say -dirty.' }
 
-cargo build --release
+# Its own target folder, so a Kennel running from target\release can't block the build.
+$out = 'target\package'
+cargo build --release --target-dir $out
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
 $name = "Kennel-v$version-windows-x64"
@@ -22,8 +24,8 @@ $dist = Join-Path $root 'dist'
 $stage = Join-Path $env:TEMP "kennel-package-$version"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage, $dist | Out-Null
-Copy-Item target\release\kennel.exe (Join-Path $stage 'Kennel.exe')
-Copy-Item target\release\kennel-runner.exe (Join-Path $stage 'kennel-runner.exe')
+Copy-Item "$out\release\kennel.exe" (Join-Path $stage 'Kennel.exe')
+Copy-Item "$out\release\kennel-runner.exe" (Join-Path $stage 'kennel-runner.exe')
 
 $zip = Join-Path $dist "$name.zip"
 Remove-Item -Force $zip -ErrorAction SilentlyContinue
