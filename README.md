@@ -58,7 +58,8 @@ when building and Kennel sends it as `X-API-Key`. Without it the public API is u
 ## Updates
 
 Kennel looks for a newer release on [GitHub](https://github.com/askitcommv-bit/kennel/releases)
-20 seconds after it starts, then once a day. When there is one it asks first, showing what's new, and
+20 seconds after it starts, then once a day, and when you bring its window up if it last looked over an
+hour ago (Kennel lives in the tray for days). When there is one it asks first, showing what's new, and
 nothing is downloaded unless you choose **Update now**. After *Later*, the status bar's **Updates** link
 reads **Update vX.Y.Z** until you do. That link opens the updater any time, to check by hand; Settings
 has a switch to stop looking (`config\update.json`).

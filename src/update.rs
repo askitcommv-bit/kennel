@@ -1,6 +1,8 @@
 //! Updates from Kennel's GitHub Releases, only with your consent. Kennel looks for a newer release
-//! shortly after it starts and then once a day (Settings can switch that off, and "Check now" is
-//! always there). When there is one, Kennel asks; only a yes downloads anything.
+//! shortly after it starts, then once a day, and also when you bring its window up and the last look
+//! is over an hour old: Kennel lives in the tray for days, and opening it is when you'd see the
+//! question. Settings can switch that off, and "Check now" is always there. When there is a newer
+//! release, Kennel asks; only a yes downloads anything.
 //!
 //! Installing swaps the files in place. Windows won't overwrite a running .exe, but it will rename
 //! one: the running Kennel.exe moves aside to `Kennel.exe.<time>.old`, the new one takes its name,
@@ -13,9 +15,16 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::supervisor::lock;
+
+/// Startup work comes first: no automatic check in Kennel's first seconds.
+pub const STARTUP_GRACE: Duration = Duration::from_secs(20);
+/// While Kennel runs, it looks at least this often...
+pub const RECHECK_DAILY: Duration = Duration::from_secs(24 * 3600);
+/// ...and when its window comes up, if it last looked longer ago than this.
+pub const RECHECK_ON_OPEN: Duration = Duration::from_secs(3600);
 
 pub const RELEASES_URL: &str = "https://github.com/askitcommv-bit/kennel/releases";
 const LATEST_URL: &str = "https://api.github.com/repos/askitcommv-bit/kennel/releases/latest";
@@ -83,6 +92,9 @@ pub struct Updater {
     prefs: Mutex<Prefs>,
     latest: Mutex<Option<Release>>,
     checked_at: AtomicU64,
+    /// When the last check started, answered or not (ms since the epoch).
+    tried_at: AtomicU64,
+    started: Instant,
     installing: AtomicBool,
 }
 
@@ -90,7 +102,15 @@ impl Updater {
     pub fn new(home: &Path) -> Self {
         let prefs_path = home.join("config").join("update.json");
         let prefs = std::fs::read_to_string(&prefs_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Updater { prefs_path, prefs: Mutex::new(prefs), latest: Mutex::new(None), checked_at: AtomicU64::new(0), installing: AtomicBool::new(false) }
+        Updater {
+            prefs_path,
+            prefs: Mutex::new(prefs),
+            latest: Mutex::new(None),
+            checked_at: AtomicU64::new(0),
+            tried_at: AtomicU64::new(0),
+            started: Instant::now(),
+            installing: AtomicBool::new(false),
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -116,8 +136,24 @@ impl Updater {
         Ok(prefs.auto_check)
     }
 
+    /// The automatic check: only when it's switched on, Kennel is past its first seconds, and the
+    /// last attempt is older than `max_age`. Failed attempts count, so an offline PC doesn't ask
+    /// GitHub every time the window gets focus. `Some` when there's a newer release.
+    pub async fn check_if_due(&self, max_age: Duration) -> Option<Release> {
+        let (now, last) = (crate::now_ms(), self.tried_at.load(Ordering::Relaxed));
+        if !self.auto_check() || self.started.elapsed() < STARTUP_GRACE || !is_due(last, now, max_age) {
+            return None;
+        }
+        // Two triggers at once (the daily tick and a window focus) make one request.
+        if self.tried_at.compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        self.check().await.ok().flatten()
+    }
+
     /// Asks GitHub for the latest release. `Some` when it's newer than this build.
     pub async fn check(&self) -> Result<Option<Release>, String> {
+        self.tried_at.store(crate::now_ms(), Ordering::Relaxed);
         let headers = [("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")];
         let (code, body) = tokio::time::timeout(CHECK_TIMEOUT, crate::http::get(LATEST_URL, &headers, true, MAX_API_BYTES))
             .await
@@ -161,6 +197,11 @@ impl Updater {
         self.installing.store(false, Ordering::SeqCst);
         result
     }
+}
+
+/// Whether a check that last started at `last` (0: never) is due again at `now` (both ms since the epoch).
+fn is_due(last: u64, now: u64, max_age: Duration) -> bool {
+    last == 0 || now.saturating_sub(last) >= max_age.as_millis() as u64
 }
 
 struct Files {
@@ -370,6 +411,17 @@ mod tests {
         assert_eq!(parse_release(RELEASE.as_bytes(), "0.10.0").unwrap(), None, "older release");
         assert!(parse_release(br#"{"tag_name": "v9.0.0", "assets": []}"#, "0.3.0").is_err(), "no download");
         assert!(parse_release(b"{}", "0.3.0").is_err());
+    }
+
+    #[test]
+    fn checks_again_only_when_due() {
+        let hour = 3_600_000;
+        assert!(is_due(0, 5, RECHECK_ON_OPEN), "never checked");
+        assert!(!is_due(10 * hour, 10 * hour + hour / 2, RECHECK_ON_OPEN), "half an hour ago");
+        assert!(is_due(10 * hour, 11 * hour, RECHECK_ON_OPEN));
+        assert!(!is_due(10 * hour, 20 * hour, RECHECK_DAILY));
+        assert!(is_due(10 * hour, 34 * hour, RECHECK_DAILY));
+        assert!(!is_due(10 * hour, 9 * hour, RECHECK_ON_OPEN), "clock set back");
     }
 
     #[test]

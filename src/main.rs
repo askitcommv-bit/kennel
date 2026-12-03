@@ -284,21 +284,25 @@ async fn install_update(app: AppHandle, updater: State<'_, Arc<Updater>>) -> Res
     Ok(())
 }
 
-/// Looks for an update a little after start (startup work comes first), then once a day.
+/// The automatic update check (see update.rs for when it's due). Tells the UI, which asks.
 /// Debug builds don't look by themselves, so a dev build never offers to replace itself.
-async fn update_checks(app: AppHandle) {
+async fn check_for_update(app: AppHandle, max_age: Duration) {
     if cfg!(debug_assertions) {
         return;
     }
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    let updater = app.state::<Arc<Updater>>().inner().clone();
+    if let Some(release) = updater.check_if_due(max_age).await {
+        let _ = app.emit("update-available", release);
+    }
+}
+
+/// A little after start, then daily. Hourly ticks against the clock, so a PC that slept through
+/// the day still checks soon after it wakes.
+async fn update_checks(app: AppHandle) {
+    tokio::time::sleep(update::STARTUP_GRACE).await;
     loop {
-        let updater = app.state::<Arc<Updater>>().inner().clone();
-        if updater.auto_check() {
-            if let Ok(Some(release)) = updater.check().await {
-                let _ = app.emit("update-available", release);
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        check_for_update(app.clone(), update::RECHECK_DAILY).await;
+        tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
 
@@ -483,6 +487,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Brought up from the tray (or anywhere): look for an update if it's been a while.
+            if let WindowEvent::Focused(true) = event {
+                spawn(check_for_update(window.app_handle().clone(), update::RECHECK_ON_OPEN));
+            }
             // Closing the window keeps the watchdog running in the tray.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
