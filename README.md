@@ -40,7 +40,8 @@ bundled default and writes logs next to it in `logs\`.
 - Launching it again just focuses the existing window.
 - **Drag the sidebar's right edge** to make room for long service names. Double-click it for the default width.
 - **The status bar** shows how many services are up, the watchdog's latest action (click it for Activity), shortcuts, and **Updates | by askit.fun**.
-- **Light or dark:** Settings → Appearance. *System* follows Windows; the window's title bar follows too (`config\ui.json`).
+- **Day or night:** the sun/moon button next to the heart shows the theme and switches it. Settings →
+  Appearance also has *System*, which follows Windows. The window's title bar follows too (`config\ui.json`).
 - **Portable mode:** put a `config\services.json` next to the exe, and Kennel uses that folder instead.
   `KENNEL_HOME` overrides both.
 

@@ -974,13 +974,43 @@ function buildLabel() {
 // ---- theme ------------------------------------------------------------------------
 // System (follows Windows), Light or Dark. Kennel keeps the choice (config\ui.json, which also sets
 // the window's title bar); localStorage holds a copy so index.html paints the first frame right.
+// The sun/moon button beside the heart shows the theme on screen and flips between day and night;
+// Settings → Appearance also offers System.
+
+const SUN = '<svg class="ico-line" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>';
+const MOON = '<svg class="ico-line" viewBox="0 0 24 24"><path d="M19.5 14.6A7.8 7.8 0 0 1 9.4 4.5a7.8 7.8 0 1 0 10.1 10.1z"/></svg>';
+const windowsDark = matchMedia('(prefers-color-scheme: dark)');
+
+/** The theme on screen: the chosen one, or Windows' when following it. */
+function shownTheme() { return document.documentElement.dataset.theme || (windowsDark.matches ? 'dark' : 'light'); }
+
+function showThemeButton() {
+  const night = shownTheme() === 'dark';
+  const btn = $('#themeBtn');
+  btn.innerHTML = night ? MOON : SUN;
+  btn.setAttribute('aria-label', night ? 'Night theme: switch to day' : 'Day theme: switch to night');
+  btn.dataset.tip = `${night ? 'Night theme|Click for the day theme.' : 'Day theme|Click for the night theme.'} Settings can follow Windows instead.`;
+}
 
 function applyTheme(theme) {
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
   try { localStorage.setItem('kennel.theme', theme); } catch { /* storage off */ }
+  showThemeButton();
 }
+
+function setTheme(theme) {
+  applyTheme(theme); // at once; saving and the title bar follow
+  call('set_theme', { theme }).catch(() => {});
+}
+
+showThemeButton();
 invoke('get_theme').then(applyTheme).catch(() => {});
+windowsDark.addEventListener('change', showThemeButton);
+$('#themeBtn').addEventListener('click', () => {
+  setTheme(shownTheme() === 'dark' ? 'light' : 'dark');
+  refreshTip(); // the tooltip under the pointer now says the other theme
+});
 
 function openAskit() { call('open_url', { url: 'https://askit.fun' }).catch(() => {}); }
 $('#sbAskit').addEventListener('click', openAskit);
@@ -1802,9 +1832,7 @@ async function openSettings() {
   document.addEventListener('keydown', onKey, true);
   wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) close(); });
   wrap.addEventListener('change', (e) => {
-    if (e.target.name !== 'theme') return;
-    applyTheme(e.target.value); // at once; saving and the title bar follow
-    call('set_theme', { theme: e.target.value }).catch(() => {});
+    if (e.target.name === 'theme') setTheme(e.target.value);
   });
   wrap.addEventListener('click', (e) => {
     const b = e.target.closest('[data-set]');
