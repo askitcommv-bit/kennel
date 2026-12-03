@@ -1687,13 +1687,12 @@ setInterval(() => {
 
 async function boot() {
   if (!S.build) {
-    // The version is in the window title ("Kennel v0.4.0 — by askit.fun") and in About.
+    // Name and version are in the window title ("Kennel v0.5.0 — by askit.fun") and in About.
     S.build = await invoke('build_info').catch(() => null);
     S.version = S.build?.version || '';
   }
   const ov = await invoke('overview');
-  document.title = S.build?.title || ov.appName;
-  $('#appName').textContent = ov.appName;
+  document.title = S.build?.title || 'Kennel';
   S.groups = ov.groups;
   S.profiles = ov.profiles;
   S.services = new Map(ov.services.map((s) => [s.cfg.id, s]));
@@ -1720,8 +1719,6 @@ listen('reload', () => { S.dirty = false; boot(); });
 // services.json was edited outside Kennel: take the new list, but leave a form being edited alone.
 listen('config', async () => {
   const ov = await invoke('overview');
-  document.title = ov.appName;
-  $('#appName').textContent = ov.appName;
   S.groups = ov.groups;
   S.profiles = ov.profiles;
   S.services = new Map(ov.services.map((s) => [s.cfg.id, s]));

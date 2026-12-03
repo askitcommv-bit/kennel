@@ -86,13 +86,8 @@ svg { flex: none; }
 /* While dragging, the whole window shows the resize cursor and nothing gets selected or hovered. */
 body.resizing, body.resizing * { cursor: col-resize !important; user-select: none !important; }
 body.resizing .main { pointer-events: none; }
-.brand { display: flex; align-items: center; gap: 10px; padding: 16px 12px 12px 16px; }
-/* Name, then the menu and the heart right beside it. */
-.brand .menu-wrap { margin-left: -2px; }
-.brand .menu-wrap + .heart-btn { margin-left: -10px; }
-.mark { width: 24px; height: 24px; border-radius: 7px; background: var(--raised); border: 1px solid var(--line); display: grid; place-items: center; }
-.mark svg { width: 16px; height: 16px; fill: var(--accent); }
-.brand-name { font: 600 var(--fs-l)/1 var(--display); letter-spacing: .1px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The sidebar's top row: the menu, then the heart. Kennel's name and version are in the title bar. */
+.brand { display: flex; align-items: center; gap: 2px; padding: 10px 8px 6px; }
 
 .icon-btn {
   width: 28px; height: 28px; display: inline-grid; place-items: center;
