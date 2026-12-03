@@ -30,6 +30,8 @@ Copy-Item "$out\release\kennel.exe" (Join-Path $stage 'Kennel.exe')
 # runner byte for byte. A rebuild differs in its timestamps alone, and a different file would make
 # the updater swap the runner for nothing (and manual updaters wonder whether to replace it).
 $runnerSources = 'src/bin/kennel-runner.rs', 'src/host.rs', 'src/job.rs'
+# Release tags are made on GitHub; fetch them so the previous one is here to compare with.
+git fetch --tags --quiet 2>$null
 $previous = Get-ChildItem $dist -Filter 'Kennel-v*-windows-x64.zip' |
     ForEach-Object { if ($_.Name -match '^Kennel-v(\d+\.\d+\.\d+)-') { [pscustomobject]@{ Zip = $_.FullName; Version = [version]$Matches[1] } } } |
     Where-Object { $_.Version -lt [version]$version } | Sort-Object Version | Select-Object -Last 1
