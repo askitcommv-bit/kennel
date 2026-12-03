@@ -42,7 +42,7 @@ pub struct UiPrefs {
 impl UiPrefs {
     pub fn new(home: &Path) -> Self {
         let path = home.join("config").join("ui.json");
-        let file = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let file = crate::config::read_json(&path).unwrap_or_default();
         UiPrefs { path, file: Mutex::new(file) }
     }
 

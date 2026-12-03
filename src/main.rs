@@ -443,6 +443,21 @@ fn build_tray(app: &tauri::App, sup: &Arc<Supervisor>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Start-up failed, most often over a mistake in services.json. Kennel has no console window, so
+/// without this it would simply not open: say why in a message box, then quit. The runner and the
+/// services it runs are separate processes and keep going.
+fn startup_failed(error: &str) -> ! {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text = format!(
+        "Kennel couldn't start.\n\n{error}\n\nIf this is about services.json, fix it in a text editor and open Kennel again. Services that are running keep running."
+    );
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(&text), wide("Kennel"));
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    std::process::exit(1);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--demo") {
@@ -459,9 +474,9 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![HIDDEN_ARG])))
         .setup(move |app| {
-            let paths = Paths::resolve()?;
+            let paths = Paths::resolve().unwrap_or_else(|e| startup_failed(&format!("Kennel's folder: {e}")));
             let (tx, rx) = mpsc::unbounded_channel();
-            let sup = Supervisor::new(&paths, tx)?;
+            let sup = Supervisor::new(&paths, tx).unwrap_or_else(|e| startup_failed(&e));
             app.manage(sup.clone());
             app.manage(Stats(Mutex::new(SystemStats::default())));
             app.manage(Home(paths.home.clone()));

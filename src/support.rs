@@ -76,7 +76,7 @@ pub struct Support {
 impl Support {
     pub fn new(home: &Path) -> Self {
         let state_path = home.join("config").join("support.json");
-        let state = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let state = crate::config::read_json(&state_path).unwrap_or_default();
         Support { state_path, cache_path: home.join("cache").join("supporters.json"), state: Mutex::new(state) }
     }
 
@@ -95,7 +95,7 @@ impl Support {
     }
 
     fn cached(&self) -> Option<Wall> {
-        std::fs::read_to_string(&self.cache_path).ok().and_then(|t| serde_json::from_str(&t).ok())
+        crate::config::read_json(&self.cache_path).ok()
     }
 
     /// Fetches the wall and caches it. An error leaves the cache untouched; the UI ignores it.

@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -260,8 +260,15 @@ impl Paths {
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
+    read_json(path)
+}
+
+/// Reads any of Kennel's JSON files. A UTF-8 byte-order mark at the start is fine: Windows tools
+/// write one (PowerShell 5.1's `Out-File -Encoding utf8`, Notepad's "UTF-8 with BOM"), and JSON
+/// parsers don't skip it by themselves.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Writes any of Kennel's JSON files (services.json, support.json, caches).
@@ -276,6 +283,22 @@ pub fn save<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::detect_port;
+
+    #[test]
+    fn reads_files_saved_with_a_byte_order_mark() {
+        let dir = std::env::temp_dir().join(format!("kennel-bom-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("services.json");
+        // What PowerShell 5.1's Out-File -Encoding utf8 writes.
+        std::fs::write(&path, format!("\u{feff}{}", super::DEFAULT_CONFIG)).unwrap();
+        let with_bom = super::load(&path).unwrap();
+        std::fs::write(&path, super::DEFAULT_CONFIG).unwrap();
+        let without = super::load(&path).unwrap();
+        assert_eq!(with_bom.services.len(), without.services.len());
+        std::fs::write(&path, "\u{feff}{ broken").unwrap();
+        assert!(super::load(&path).unwrap_err().contains("services.json"), "errors name the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn normalize_drops_values_kennel_derives() {

@@ -101,7 +101,7 @@ pub struct Updater {
 impl Updater {
     pub fn new(home: &Path) -> Self {
         let prefs_path = home.join("config").join("update.json");
-        let prefs = std::fs::read_to_string(&prefs_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let prefs = crate::config::read_json(&prefs_path).unwrap_or_default();
         Updater {
             prefs_path,
             prefs: Mutex::new(prefs),
