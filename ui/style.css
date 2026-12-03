@@ -1,26 +1,30 @@
 /* Kennel: calm by default. Neutral surfaces, colour only for state,
    four type sizes (12 / 13 / 15 / 20), 4px spacing grid. */
 
+/* Both themes in one place: light-dark(<light>, <dark>) picks by color-scheme. That follows
+   Windows unless Settings chooses one: data-theme on <html>, set before the first paint. */
 :root {
-  --bg: #121315;
-  --surface: #17181b;
-  --raised: #1d1e22;
-  --hover: #202227;
-  --line: #2a2c31;
-  --line-soft: #1f2125;
-  --text: #e8e8eb;
-  --text-2: #a6a8ae;
-  --text-3: #80838b;
-  --accent: #72c79c;
-  --accent-ink: #0d1f15;
-  --ok: #72c79c;
-  --info: #8fa9cc;
-  --warn: #dcaa5c;
-  --bad: #e27272;
-  --off: #464950;
-  --log-bg: #0f1012;
-  --focus: #8fa9cc;
-  --shadow: 0 12px 32px rgba(0, 0, 0, .45);
+  color-scheme: light dark;
+  --bg: light-dark(#f5f5f3, #121315);
+  --surface: light-dark(#ffffff, #17181b);
+  --raised: light-dark(#fafaf8, #1d1e22);
+  --hover: light-dark(#f0f0ed, #202227);
+  --line: light-dark(#e2e2de, #2a2c31);
+  --line-soft: light-dark(#ececea, #1f2125);
+  --text: light-dark(#1c1d1f, #e8e8eb);
+  --text-2: light-dark(#55585e, #a6a8ae);
+  --text-3: light-dark(#6c6f76, #80838b);
+  --accent: light-dark(#2f8a5c, #72c79c);
+  --accent-ink: light-dark(#ffffff, #0d1f15);
+  --ok: light-dark(#2f8a5c, #72c79c);
+  --info: light-dark(#46689a, #8fa9cc);
+  --warn: light-dark(#a2650d, #dcaa5c);
+  --bad: light-dark(#be3a38, #e27272);
+  --off: light-dark(#c4c5c9, #464950);
+  --log-bg: light-dark(#fbfbfa, #0f1012);
+  --focus: light-dark(#46689a, #8fa9cc);
+  --heart: light-dark(#c2456a, #e3829c);
+  --shadow: 0 12px 32px light-dark(rgba(20, 20, 20, .12), rgba(0, 0, 0, .45));
 
   --mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
   --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -31,33 +35,9 @@
   --fs-l: 15px;
   --fs-xl: 20px;
   --r: 8px;
-  color-scheme: dark;
 }
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    --bg: #f5f5f3;
-    --surface: #ffffff;
-    --raised: #fafaf8;
-    --hover: #f0f0ed;
-    --line: #e2e2de;
-    --line-soft: #ececea;
-    --text: #1c1d1f;
-    --text-2: #55585e;
-    --text-3: #6c6f76;
-    --accent: #2f8a5c;
-    --accent-ink: #ffffff;
-    --ok: #2f8a5c;
-    --info: #46689a;
-    --warn: #a2650d;
-    --bad: #be3a38;
-    --off: #c4c5c9;
-    --log-bg: #fbfbfa;
-    --focus: #46689a;
-    --shadow: 0 12px 32px rgba(20, 20, 20, .12);
-    color-scheme: light;
-  }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -83,7 +63,7 @@ svg { flex: none; }
   display: grid; grid-template-columns: clamp(200px, var(--side-w, 248px), 45vw) 1fr;
   grid-template-rows: minmax(0, 1fr) auto; height: 100%;
 }
-.app > .side { grid-row: 1 / -1; }
+
 
 /* ---- sidebar ------------------------------------------------------------ */
 
@@ -109,8 +89,7 @@ body.resizing .main { pointer-events: none; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 16px 12px 12px 16px; }
 .mark { width: 24px; height: 24px; border-radius: 7px; background: var(--raised); border: 1px solid var(--line); display: grid; place-items: center; }
 .mark svg { width: 16px; height: 16px; fill: var(--accent); }
-.brand-name { font: 600 var(--fs-l)/1 var(--display); letter-spacing: .1px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.brand-ver { flex: 1; margin-left: -4px; font-size: var(--fs-s); color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.brand-name { flex: 1; font: 600 var(--fs-l)/1 var(--display); letter-spacing: .1px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .icon-btn {
   width: 28px; height: 28px; display: inline-grid; place-items: center;
@@ -385,7 +364,7 @@ h1 { margin: 0; font: 600 var(--fs-xl)/1.25 var(--display); letter-spacing: -.1p
 
 .a1 { font-weight: 700 } .a2 { opacity: .7 }
 .a30, .a90 { color: var(--text-3) } .a31, .a91 { color: var(--bad) } .a32, .a92 { color: var(--ok) } .a33, .a93 { color: var(--warn) }
-.a34, .a94 { color: var(--info) } .a35, .a95 { color: #c49bd6 } .a36, .a96 { color: #7fbfc4 } .a37, .a97 { color: var(--text) }
+.a34, .a94 { color: var(--info) } .a35, .a95 { color: light-dark(#8a4fa3, #c49bd6) } .a36, .a96 { color: light-dark(#2f7d84, #7fbfc4) } .a37, .a97 { color: var(--text) }
 
 /* ---- activity ----------------------------------------------------------- */
 
@@ -530,8 +509,6 @@ h1 { margin: 0; font: 600 var(--fs-xl)/1.25 var(--display); letter-spacing: -.1p
 /* ---- support Kennel ------------------------------------------------------- */
 /* Quiet by default: the heart only takes colour on hover and in the support panel. */
 
-:root { --heart: #e3829c; }
-@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --heart: #c2456a; } }
 
 .brand .heart-btn { margin-right: -8px; }
 .heart-btn:hover { color: var(--heart); }
@@ -582,17 +559,27 @@ h1 { margin: 0; font: 600 var(--fs-xl)/1.25 var(--display); letter-spacing: -.1p
 .update-dlg .upd-gh { margin-right: auto; }
 .update-dlg p.quiet { font-size: var(--fs-s); color: var(--text-3); }
 
-/* ---- status bar: Updates | by askit.fun, bottom right ------------------------ */
+/* ---- status bar ------------------------------------------------------------ */
+/* Across the whole window like OpenRig's: sections split by thin rules, "by askit.fun" rightmost. */
 
 .statusbar {
-  grid-column: 2; display: flex; justify-content: flex-end; align-items: center; gap: 8px;
-  height: 26px; padding: 0 14px; border-top: 1px solid var(--line-soft);
-  font-size: var(--fs-s); color: var(--text-3);
+  grid-column: 1 / -1; display: flex; align-items: stretch; min-width: 0; height: 28px;
+  background: var(--surface); border-top: 1px solid var(--line-soft);
+  font-size: var(--fs-s); color: var(--text-3); white-space: nowrap;
 }
-.sb-link { border: 0; background: none; padding: 0; font-size: inherit; color: var(--text-3); }
-.sb-link:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.sb-sec { display: flex; align-items: center; gap: 6px; padding: 0 12px; border: 0; border-left: 1px solid var(--line-soft); background: none; font-size: inherit; color: inherit; }
+.sb-sec:first-child { border-left: 0; padding-left: 16px; }
+.sb-summary b { font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.sb-summary .warn { color: var(--warn); }
+.sb-event { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; display: block; line-height: 27px; text-align: left; }
+.sb-event:hover { color: var(--text); background: var(--hover); }
+.sb-event .ts { font-variant-numeric: tabular-nums; }
+.sb-event .warn { color: var(--warn); }
+.sb-event .error { color: var(--bad); }
+.sb-link:hover { color: var(--text); background: var(--hover); }
 .sb-link.has-update { color: var(--accent); font-weight: 600; }
-.sb-sep { color: var(--line); }
+.sb-askit { color: var(--info); padding-right: 16px; }
+@media (max-width: 1240px) { .sb-hints { display: none; } }
 
 /* "by askit.fun" inside a sentence: a plain underlined link. */
 button.link { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-decoration: underline; text-underline-offset: 2px; }

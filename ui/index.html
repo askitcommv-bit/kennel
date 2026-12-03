@@ -5,8 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kennel</title>
   <link rel="stylesheet" href="style.css">
-  <!-- The saved sidebar width, applied before the first paint so the layout never jumps. -->
-  <script>try { const w = localStorage.getItem('kennel.sideWidth'); if (w) document.documentElement.style.setProperty('--side-w', w + 'px'); } catch { /* storage off */ }</script>
+  <!-- The saved sidebar width and theme, applied before the first paint so nothing jumps or flashes.
+       The theme here is a cached copy; Kennel's own setting (config\ui.json) corrects it on load. -->
+  <script>try {
+    const w = localStorage.getItem('kennel.sideWidth'); if (w) document.documentElement.style.setProperty('--side-w', w + 'px');
+    const t = localStorage.getItem('kennel.theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  } catch { /* storage off */ }</script>
 </head>
 <body>
   <div class="app">
@@ -14,7 +18,6 @@
       <div class="brand">
         <span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M8 23v-9.5l8-6 8 6V23h-5v-5h-6v5z"/></svg></span>
         <span class="brand-name" id="appName">Kennel</span>
-        <span class="brand-ver" id="appVersion"></span>
         <button class="icon-btn heart-btn" id="supportBtn" aria-label="Support Kennel" data-tip="Support Kennel|Kennel is free. See the supporters’ shout-outs, or support it yourself."></button>
         <div class="menu-wrap">
           <button class="icon-btn" id="menuBtn" aria-label="More" data-tip="More actions" aria-haspopup="menu" aria-expanded="false">
@@ -66,9 +69,11 @@
 
     <main class="main" id="main" tabindex="-1"></main>
     <footer class="statusbar">
-      <button class="sb-link" id="sbUpdates">Updates</button>
-      <span class="sb-sep" aria-hidden="true">|</span>
-      <button class="sb-link" id="sbAskit" data-tip="askit.fun|Kennel is made by askit.fun. Opens the site in your browser.">by askit.fun</button>
+      <span class="sb-sec sb-summary" id="sbSummary"></span>
+      <button class="sb-sec sb-event" id="sbEvent" data-tip="Activity|What the watchdog did last. Click for the whole history."></button>
+      <span class="sb-sec sb-hints">Ctrl+S save · / search output · Drag services between groups · Right-click for more</span>
+      <button class="sb-sec sb-link" id="sbUpdates">Updates</button>
+      <button class="sb-sec sb-link sb-askit" id="sbAskit" data-tip="askit.fun|Kennel is made by askit.fun. Opens the site in your browser.">by askit.fun</button>
     </footer>
   </div>
 

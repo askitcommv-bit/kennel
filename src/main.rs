@@ -12,6 +12,7 @@ mod runner;
 mod supervisor;
 mod support;
 mod system;
+mod ui_prefs;
 mod unzip;
 mod update;
 
@@ -23,6 +24,7 @@ use std::time::Duration;
 use supervisor::{lock, LogLine, Msg, Overview, Supervisor, UiEvent, CREATE_NO_WINDOW};
 use support::{Support, Wall};
 use system::{Sampler, SystemStats};
+use ui_prefs::{Theme, UiPrefs};
 use update::{Release, Updater};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -307,6 +309,21 @@ async fn update_checks(app: AppHandle) {
 }
 
 #[tauri::command]
+fn get_theme(prefs: State<UiPrefs>) -> Theme {
+    prefs.theme()
+}
+
+/// Saves the theme and gives the window's title bar the same one.
+#[tauri::command]
+fn set_theme(app: AppHandle, prefs: State<UiPrefs>, theme: Theme) -> Result<Theme, String> {
+    let theme = prefs.set_theme(theme)?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_theme(theme.native());
+    }
+    Ok(theme)
+}
+
+#[tauri::command]
 fn quit(app: AppHandle) -> Result<(), String> {
     // The runner keeps the services going; reopening Kennel picks them up again.
     app.exit(0);
@@ -450,9 +467,13 @@ fn main() {
             app.manage(Home(paths.home.clone()));
             app.manage(Support::new(&paths.home));
             app.manage(Arc::new(Updater::new(&paths.home)));
+            let ui = UiPrefs::new(&paths.home);
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title(&build_info::window_title());
+                // Before the window is first shown, so its title bar never flashes the other theme.
+                let _ = w.set_theme(ui.theme().native());
             }
+            app.manage(ui);
 
             spawn(forward(app.handle().clone(), sup.clone(), rx));
 
@@ -536,6 +557,8 @@ fn main() {
             check_update,
             set_update_auto_check,
             install_update,
+            get_theme,
+            set_theme,
             quit
         ])
         .run(tauri::generate_context!())

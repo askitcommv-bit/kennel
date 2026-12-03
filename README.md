@@ -39,6 +39,8 @@ bundled default and writes logs next to it in `logs\`.
   The runner exits by itself 30 s after nothing is running and Kennel is closed.
 - Launching it again just focuses the existing window.
 - **Drag the sidebar's right edge** to make room for long service names. Double-click it for the default width.
+- **The status bar** shows how many services are up, the watchdog's latest action (click it for Activity), shortcuts, and **Updates | by askit.fun**.
+- **Light or dark:** Settings → Appearance. *System* follows Windows; the window's title bar follows too (`config\ui.json`).
 - **Portable mode:** put a `config\services.json` next to the exe, and Kennel uses that folder instead.
   `KENNEL_HOME` overrides both.
 
@@ -129,6 +131,8 @@ node tests/port-detection.test.js
 - `src/http.rs`: the small HTTP/1.0 client behind health checks, the supporters wall and update downloads
 - `src/support.rs`: the first-launch welcome window's state and the supporters wall (fetch, cache)
 - `src/update.rs`: update checks against GitHub Releases: download, verify, swap in place, restart
+- `src/ui_prefs.rs`: the theme choice (`config\ui.json`), which also sets the window's title bar
+- `src/build_info.rs`: version, build number and commit for the window title and About (set by `build.rs`)
 - `src/unzip.rs`: just enough ZIP reading to unpack a release
 - `src/main.rs`: window, tray, IPC commands
 - `src/demo.rs`: `Kennel.exe --demo flaky|worker|hang`, fake services for the Demo stack

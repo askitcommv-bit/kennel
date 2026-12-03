@@ -258,7 +258,26 @@ function updateSide() {
   const unseen = $('#navUnseen');
   unseen.hidden = !S.unseen;
   unseen.textContent = S.unseen;
+  updateStatusBar(list, up);
 }
+
+// ---- status bar ----------------------------------------------------------------
+// Left: how many services are up and how many need you. Then the watchdog's latest event,
+// which opens Activity. Right: shortcuts, Updates (update.js) and "by askit.fun".
+
+let statusHtml = ['', ''];
+function updateStatusBar(list, up) {
+  const attention = list.filter((s) => ATTENTION.includes(s.rt.state)).length;
+  const summary = `<b>${up}</b> of ${plural(list.length, 'service')} up${attention ? ` · <span class="warn">${attention} need${attention === 1 ? 's' : ''} attention</span>` : ''}`;
+  const ev = S.events[S.events.length - 1];
+  const event = ev
+    ? `<span class="ts">${clock(ev.t)}</span> <span class="${ev.level}">${esc(ev.id ? `${name(ev.id)}: ` : '')}${esc(ev.msg)}</span>`
+    : 'No watchdog activity yet.';
+  // Called every second: only touch the DOM when something changed.
+  if (summary !== statusHtml[0]) $('#sbSummary').innerHTML = statusHtml[0] = summary;
+  if (event !== statusHtml[1]) $('#sbEvent').innerHTML = statusHtml[1] = event;
+}
+$('#sbEvent').addEventListener('click', () => go('activity'));
 
 function renderSys(sys) {
   if (!sys) return;
@@ -951,6 +970,17 @@ function buildLabel() {
   const b = S.build;
   return b ? `Kennel v${b.version} · build ${b.build} · ${b.commit}` : 'Kennel';
 }
+
+// ---- theme ------------------------------------------------------------------------
+// System (follows Windows), Light or Dark. Kennel keeps the choice (config\ui.json, which also sets
+// the window's title bar); localStorage holds a copy so index.html paints the first frame right.
+
+function applyTheme(theme) {
+  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem('kennel.theme', theme); } catch { /* storage off */ }
+}
+invoke('get_theme').then(applyTheme).catch(() => {});
 
 function openAskit() { call('open_url', { url: 'https://askit.fun' }).catch(() => {}); }
 $('#sbAskit').addEventListener('click', openAskit);
@@ -1657,9 +1687,9 @@ setInterval(() => {
 
 async function boot() {
   if (!S.build) {
+    // The version is in the window title ("Kennel v0.4.0 — by askit.fun") and in About.
     S.build = await invoke('build_info').catch(() => null);
     S.version = S.build?.version || '';
-    $('#appVersion').textContent = S.version ? `v${S.version}` : '';
   }
   const ov = await invoke('overview');
   document.title = S.build?.title || ov.appName;
@@ -1731,10 +1761,11 @@ async function openSettings() {
   closeCtx();
   hideTip();
   if ($('.settings-dlg')) return;
-  const [winStart, notify, upd] = await Promise.all([
+  const [winStart, notify, upd, theme] = await Promise.all([
     invoke('get_autostart').catch(() => false),
     invoke('get_notify').catch(() => true),
     invoke('update_status').catch(() => null),
+    invoke('get_theme').catch(() => 'system'),
   ]);
   const prevFocus = document.activeElement;
   const wrap = document.createElement('div');
@@ -1745,6 +1776,11 @@ async function openSettings() {
       <h3>Kennel</h3>
       ${switchRow('winstart', winStart, 'Start with Windows', 'Opens quietly in the tray when you sign in.')}
       ${switchRow('notify', notify, 'Crash notifications', 'A Windows notification when a service crashes or hangs, saying what Kennel does about it.')}
+    </section>
+    <section class="set-sec">
+      <h3>Appearance</h3>
+      <div class="set-file"><span><b>Theme</b><small>System follows Windows’ light or dark setting.</small></span>
+        ${seg('theme', theme, [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])}</div>
     </section>
     <section class="set-sec">
       <h3>Files</h3>
@@ -1768,6 +1804,11 @@ async function openSettings() {
   const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
   document.addEventListener('keydown', onKey, true);
   wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) close(); });
+  wrap.addEventListener('change', (e) => {
+    if (e.target.name !== 'theme') return;
+    applyTheme(e.target.value); // at once; saving and the title bar follow
+    call('set_theme', { theme: e.target.value }).catch(() => {});
+  });
   wrap.addEventListener('click', (e) => {
     const b = e.target.closest('[data-set]');
     if (!b) return;
