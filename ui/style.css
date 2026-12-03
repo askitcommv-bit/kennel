@@ -87,9 +87,12 @@ svg { flex: none; }
 body.resizing, body.resizing * { cursor: col-resize !important; user-select: none !important; }
 body.resizing .main { pointer-events: none; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 16px 12px 12px 16px; }
+/* Name, then the menu and the heart right beside it. */
+.brand .menu-wrap { margin-left: -2px; }
+.brand .menu-wrap + .heart-btn { margin-left: -10px; }
 .mark { width: 24px; height: 24px; border-radius: 7px; background: var(--raised); border: 1px solid var(--line); display: grid; place-items: center; }
 .mark svg { width: 16px; height: 16px; fill: var(--accent); }
-.brand-name { flex: 1; font: 600 var(--fs-l)/1 var(--display); letter-spacing: .1px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand-name { font: 600 var(--fs-l)/1 var(--display); letter-spacing: .1px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .icon-btn {
   width: 28px; height: 28px; display: inline-grid; place-items: center;
@@ -510,7 +513,6 @@ h1 { margin: 0; font: 600 var(--fs-xl)/1.25 var(--display); letter-spacing: -.1p
 /* Quiet by default: the heart only takes colour on hover and in the support panel. */
 
 
-.brand .heart-btn { margin-right: -8px; }
 .heart-btn:hover { color: var(--heart); }
 .heart { display: inline-grid; place-items: center; color: var(--heart); }
 .heart svg { width: 1em; height: 1em; fill: currentColor; }
